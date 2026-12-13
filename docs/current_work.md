@@ -2,7 +2,7 @@
 
 ## Project Status
 
-- **Active Phase**: Technical Design (`docs/design_doc.md`)
+- **Active Phase**: Ready for Phase 2 (Foundation, Domain Models & Sanitization)
 - **Unit Tests**: `0 passed; 0 failed` (`cargo test`)
 
 ## Environment Summary
@@ -19,4 +19,13 @@
 - [x] Phase 0: Barebones project bootstrap (Git, Cargo crate, `Justfile`, `prek`
   hooks, markdown formatting/linting, baseline docs, and `.sbx` Docker Sandbox)
 - [x] Phase 1a: Define project scope and draft [PRD](PRD.md)
-- [ ] Phase 1b: Draft technical design in [Design Document](design_doc.md)
+- [x] Phase 1b: Draft technical design in [Design Document](design_doc.md)
+- [ ] Phase 2: Foundation, domain models, CLI skeleton, and cross-platform path
+  sanitization
+- [ ] Phase 3: Stage 1 (`analyze`) — discovery, BLAKE3 hashing, `lofty` probing,
+  and Takeout CSV parsing
+- [ ] Phase 4: Stage 2 (`plan`) — inference, deduplication, collisions,
+  overrides, and offline playlist matching
+- [ ] Phase 5: Stage 3 (`execute`) — pre-flight checks, atomic verified copies,
+  and `.m3u8` generation
+- [ ] Phase 6: End-to-end integration hardening and documentation sync
