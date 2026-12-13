@@ -376,9 +376,10 @@ For each unique audio file:
      `.{ext}`.
 1. **Cross-Platform Sanitization (`src/sanitize.rs`)**:
    - Normalize strings to Unicode NFC (`unicode-normalization`).
-   - Replace illegal characters (`< > : " / \ | ? *` and ASCII control chars
-     `0x00..=0x1F`) with `_`, collapse consecutive whitespace to a single space,
-     and trim leading/trailing spaces and trailing dots `.`.
+   - Replace illegal characters (`< > : " / \ | ? *` and non-tab control chars
+     `0x00..=0x1F`, `0x7F`) with `_`, collapse consecutive whitespace (including
+     tabs) to a single space, and trim leading/trailing spaces and trailing dots
+     `.`.
    - Prefix/suffix Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
      `COM1`–`COM9`, `LPT1`–`LPT9`, matched case-insensitively on stem) with `_`.
    - Truncate individual segments safely on UTF-8 char boundaries to at most 200

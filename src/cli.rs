@@ -1,0 +1,473 @@
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Parser, Subcommand};
+use thiserror::Error;
+
+/// Exit code when all operations succeed.
+pub const EXIT_OK: u8 = 0;
+/// Exit code for pre-flight failures or runtime/item failures.
+pub const EXIT_RUNTIME_ERROR: u8 = 1;
+/// Exit code for invalid CLI arguments, unreadable inputs, schema errors, or invalid overrides.
+pub const EXIT_USAGE_OR_INPUT_ERROR: u8 = 2;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CliValidationError {
+    #[error("analyze requires at least one --takeout or --existing-library directory")]
+    MissingAnalyzeSources,
+
+    #[error("invalid {flag}: path must not be empty")]
+    EmptyPath { flag: &'static str },
+
+    #[error("invalid --unsorted-dir '{value}': {reason}")]
+    InvalidUnsortedDir { value: String, reason: String },
+}
+
+/// Consolidate YouTube Music Takeout exports and an existing album library into
+/// a unified cross-platform `<Artist>/<Album>/` music library.
+#[derive(Debug, Parser)]
+#[command(name = "music_organizer", version, about)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Stage 1 (read-only): scan roots, hash audio/art, probe tags, and parse Takeout CSVs.
+    Analyze(AnalyzeArgs),
+    /// Stage 2 (read-only): compute a deterministic migration plan and anomaly report.
+    Plan(PlanArgs),
+    /// Stage 3 (destination writes only): verify pre-flight checks and execute a migration plan.
+    Execute(ExecuteArgs),
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct AnalyzeArgs {
+    /// Extracted Google Takeout root directory (repeatable).
+    #[arg(long = "takeout", value_name = "DIR")]
+    pub takeout: Vec<PathBuf>,
+
+    /// Existing local `<Album>/` music library root directory (repeatable).
+    #[arg(long = "existing-library", value_name = "DIR")]
+    pub existing_library: Vec<PathBuf>,
+
+    /// Optional existing unified target library to catalog for incremental runs.
+    #[arg(long = "target-library", value_name = "DIR")]
+    pub target_library: Option<PathBuf>,
+
+    /// Path to write the Stage 1 analysis JSON catalog.
+    #[arg(long = "output", value_name = "FILE", default_value = "analysis.json")]
+    pub output: PathBuf,
+
+    /// Path to write the human-readable Stage 1 Markdown report.
+    #[arg(
+        long = "report",
+        value_name = "FILE",
+        default_value = "analysis_report.md"
+    )]
+    pub report: PathBuf,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct PlanArgs {
+    /// Path to the Stage 1 `analysis.json` catalog.
+    #[arg(long = "analysis", value_name = "FILE")]
+    pub analysis: PathBuf,
+
+    /// Destination root directory for the unified music library.
+    #[arg(long = "target-root", value_name = "DIR")]
+    pub target_root: PathBuf,
+
+    /// Optional `overrides.toml` file for manual metadata, collision, or playlist overrides.
+    #[arg(long = "overrides", value_name = "FILE")]
+    pub overrides: Option<PathBuf>,
+
+    /// Top-level folder name inside `--target-root` for tracks missing Artist or Album.
+    #[arg(
+        long = "unsorted-dir",
+        value_name = "NAME",
+        default_value = "_Unsorted"
+    )]
+    pub unsorted_dir: String,
+
+    /// Optional path to generate a commented starter `overrides.toml` (refuses to overwrite).
+    #[arg(long = "init-overrides", value_name = "FILE")]
+    pub init_overrides: Option<PathBuf>,
+
+    /// Path to write the Stage 2 `plan.json` artifact.
+    #[arg(long = "output", value_name = "FILE", default_value = "plan.json")]
+    pub output: PathBuf,
+
+    /// Path to write the human-readable Stage 2 Markdown anomaly report.
+    #[arg(long = "report", value_name = "FILE", default_value = "plan_report.md")]
+    pub report: PathBuf,
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct ExecuteArgs {
+    /// Path to the Stage 2 `plan.json` execution plan.
+    #[arg(long = "plan", value_name = "FILE")]
+    pub plan: PathBuf,
+
+    /// Run all pre-flight checks and report actions without writing to the target library.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Extra free-space safety margin in MiB required on the destination volume.
+    #[arg(long = "space-margin-mb", value_name = "MB", default_value_t = 100)]
+    pub space_margin_mb: u64,
+
+    /// Path to append per-item JSONL execution events.
+    #[arg(
+        long = "log",
+        value_name = "FILE",
+        default_value = "execution_log.jsonl"
+    )]
+    pub log: PathBuf,
+
+    /// Path to write the final Stage 3 Markdown execution report.
+    #[arg(
+        long = "report",
+        value_name = "FILE",
+        default_value = "execution_report.md"
+    )]
+    pub report: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidatedCommand {
+    Analyze(AnalyzeArgs),
+    Plan(PlanArgs),
+    Execute(ExecuteArgs),
+}
+
+impl Cli {
+    /// Validates semantic CLI invariants that `clap` cannot express structurally
+    /// (such as non-empty paths, at least one Stage 1 source root, and a safe,
+    /// non-reserved `--unsorted-dir` segment name).
+    pub fn into_validated(self) -> Result<ValidatedCommand, CliValidationError> {
+        match self.command {
+            Command::Analyze(args) => {
+                if args.takeout.is_empty() && args.existing_library.is_empty() {
+                    return Err(CliValidationError::MissingAnalyzeSources);
+                }
+                for path in &args.takeout {
+                    ensure_non_empty_path("--takeout", path)?;
+                }
+                for path in &args.existing_library {
+                    ensure_non_empty_path("--existing-library", path)?;
+                }
+                if let Some(path) = &args.target_library {
+                    ensure_non_empty_path("--target-library", path)?;
+                }
+                ensure_non_empty_path("--output", &args.output)?;
+                ensure_non_empty_path("--report", &args.report)?;
+                Ok(ValidatedCommand::Analyze(args))
+            }
+            Command::Plan(mut args) => {
+                ensure_non_empty_path("--analysis", &args.analysis)?;
+                ensure_non_empty_path("--target-root", &args.target_root)?;
+                if let Some(path) = &args.overrides {
+                    ensure_non_empty_path("--overrides", path)?;
+                }
+                if let Some(path) = &args.init_overrides {
+                    ensure_non_empty_path("--init-overrides", path)?;
+                }
+                ensure_non_empty_path("--output", &args.output)?;
+                ensure_non_empty_path("--report", &args.report)?;
+
+                let trimmed = args.unsorted_dir.trim();
+                if trimmed.is_empty() {
+                    return Err(CliValidationError::InvalidUnsortedDir {
+                        value: args.unsorted_dir,
+                        reason: "directory name must not be empty".to_string(),
+                    });
+                }
+                if trimmed.chars().all(|c| c == '.' || c.is_whitespace()) {
+                    return Err(CliValidationError::InvalidUnsortedDir {
+                        value: args.unsorted_dir,
+                        reason: "directory name must not consist only of dots".to_string(),
+                    });
+                }
+                if trimmed
+                    .chars()
+                    .any(|c| matches!(c, '/' | '\\') || c.is_control())
+                {
+                    return Err(CliValidationError::InvalidUnsortedDir {
+                        value: args.unsorted_dir,
+                        reason: "directory name must be a single path segment without separators or control characters".to_string(),
+                    });
+                }
+                let sanitized = crate::sanitize::sanitize_segment(trimmed);
+                if crate::sanitize::CaseFoldedPath::from_str_segment(&sanitized).as_str()
+                    == "playlists"
+                {
+                    return Err(CliValidationError::InvalidUnsortedDir {
+                        value: args.unsorted_dir,
+                        reason: "directory name collides with reserved 'Playlists' folder"
+                            .to_string(),
+                    });
+                }
+                args.unsorted_dir = sanitized;
+                Ok(ValidatedCommand::Plan(args))
+            }
+            Command::Execute(args) => {
+                ensure_non_empty_path("--plan", &args.plan)?;
+                ensure_non_empty_path("--log", &args.log)?;
+                ensure_non_empty_path("--report", &args.report)?;
+                Ok(ValidatedCommand::Execute(args))
+            }
+        }
+    }
+}
+
+fn ensure_non_empty_path(flag: &'static str, path: &Path) -> Result<(), CliValidationError> {
+    if path.as_os_str().is_empty() {
+        return Err(CliValidationError::EmptyPath { flag });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analyze_parses_multiple_takeouts_and_defaults() {
+        let cli = Cli::try_parse_from([
+            "music_organizer",
+            "analyze",
+            "--takeout",
+            "Takeout",
+            "--takeout",
+            "Takeout 2",
+            "--existing-library",
+            "OldLib",
+            "--target-library",
+            "Unified",
+        ])
+        .expect("parse analyze");
+
+        let ValidatedCommand::Analyze(args) = cli.into_validated().expect("validate analyze")
+        else {
+            panic!("expected Analyze variant");
+        };
+
+        assert_eq!(
+            args.takeout,
+            vec![PathBuf::from("Takeout"), PathBuf::from("Takeout 2")]
+        );
+        assert_eq!(args.existing_library, vec![PathBuf::from("OldLib")]);
+        assert_eq!(args.target_library, Some(PathBuf::from("Unified")));
+        assert_eq!(args.output, PathBuf::from("analysis.json"));
+        assert_eq!(args.report, PathBuf::from("analysis_report.md"));
+    }
+
+    #[test]
+    fn analyze_rejects_missing_sources() {
+        let cli = Cli::try_parse_from(["music_organizer", "analyze"]).expect("clap parse");
+        let err = cli
+            .into_validated()
+            .expect_err("must reject analyze without sources");
+        assert_eq!(err, CliValidationError::MissingAnalyzeSources);
+    }
+
+    #[test]
+    fn plan_parses_arguments_and_validates_unsorted_dir() {
+        let cli = Cli::try_parse_from([
+            "music_organizer",
+            "plan",
+            "--analysis",
+            "analysis.json",
+            "--target-root",
+            "Unified",
+            "--overrides",
+            "overrides.toml",
+            "--init-overrides",
+            "starter.toml",
+        ])
+        .expect("parse plan");
+
+        let ValidatedCommand::Plan(args) = cli.into_validated().expect("validate plan") else {
+            panic!("expected Plan variant");
+        };
+
+        assert_eq!(args.analysis, PathBuf::from("analysis.json"));
+        assert_eq!(args.target_root, PathBuf::from("Unified"));
+        assert_eq!(args.overrides, Some(PathBuf::from("overrides.toml")));
+        assert_eq!(args.init_overrides, Some(PathBuf::from("starter.toml")));
+        assert_eq!(args.unsorted_dir, "_Unsorted");
+        assert_eq!(args.output, PathBuf::from("plan.json"));
+        assert_eq!(args.report, PathBuf::from("plan_report.md"));
+    }
+
+    #[test]
+    fn plan_rejects_invalid_unsorted_dir_values() {
+        let cases = [
+            "",
+            "   ",
+            ".",
+            "..",
+            "...",
+            " . . . ",
+            "Playlists",
+            "playlists",
+            "a/b",
+            r"a\b",
+            "bad\0dir",
+        ];
+        let mut failures = Vec::new();
+        for bad in cases {
+            let cli = Cli::try_parse_from([
+                "music_organizer",
+                "plan",
+                "--analysis",
+                "analysis.json",
+                "--target-root",
+                "Unified",
+                "--unsorted-dir",
+                bad,
+            ])
+            .expect("clap parse");
+            if cli.into_validated().is_ok() {
+                failures.push(format!(
+                    "expected validation error for --unsorted-dir {bad:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn cli_rejects_empty_path_arguments() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "analyze --takeout",
+                &["music_organizer", "analyze", "--takeout", ""],
+            ),
+            (
+                "analyze --existing-library",
+                &["music_organizer", "analyze", "--existing-library", ""],
+            ),
+            (
+                "analyze --target-library",
+                &[
+                    "music_organizer",
+                    "analyze",
+                    "--takeout",
+                    "Takeout",
+                    "--target-library",
+                    "",
+                ],
+            ),
+            (
+                "plan --analysis",
+                &[
+                    "music_organizer",
+                    "plan",
+                    "--analysis",
+                    "",
+                    "--target-root",
+                    "Unified",
+                ],
+            ),
+            (
+                "plan --target-root",
+                &[
+                    "music_organizer",
+                    "plan",
+                    "--analysis",
+                    "analysis.json",
+                    "--target-root",
+                    "",
+                ],
+            ),
+            (
+                "execute --plan",
+                &["music_organizer", "execute", "--plan", ""],
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, argv) in cases {
+            if Cli::try_parse_from(*argv).is_ok() {
+                failures.push(format!("expected clap parse error for empty {label}"));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn into_validated_rejects_programmatic_empty_paths() {
+        let analyze_empty = Cli {
+            command: Command::Analyze(AnalyzeArgs {
+                takeout: vec![PathBuf::new()],
+                existing_library: Vec::new(),
+                target_library: None,
+                output: PathBuf::from("analysis.json"),
+                report: PathBuf::from("analysis_report.md"),
+            }),
+        };
+        assert_eq!(
+            analyze_empty.into_validated(),
+            Err(CliValidationError::EmptyPath { flag: "--takeout" })
+        );
+
+        let plan_empty = Cli {
+            command: Command::Plan(PlanArgs {
+                analysis: PathBuf::from("analysis.json"),
+                target_root: PathBuf::new(),
+                overrides: None,
+                unsorted_dir: "_Unsorted".to_string(),
+                init_overrides: None,
+                output: PathBuf::from("plan.json"),
+                report: PathBuf::from("plan_report.md"),
+            }),
+        };
+        assert_eq!(
+            plan_empty.into_validated(),
+            Err(CliValidationError::EmptyPath {
+                flag: "--target-root"
+            })
+        );
+
+        let execute_empty = Cli {
+            command: Command::Execute(ExecuteArgs {
+                plan: PathBuf::new(),
+                dry_run: false,
+                space_margin_mb: 100,
+                log: PathBuf::from("execution_log.jsonl"),
+                report: PathBuf::from("execution_report.md"),
+            }),
+        };
+        assert_eq!(
+            execute_empty.into_validated(),
+            Err(CliValidationError::EmptyPath { flag: "--plan" })
+        );
+    }
+
+    #[test]
+    fn execute_parses_defaults_and_flags() {
+        let cli = Cli::try_parse_from([
+            "music_organizer",
+            "execute",
+            "--plan",
+            "plan.json",
+            "--dry-run",
+            "--space-margin-mb",
+            "250",
+        ])
+        .expect("parse execute");
+
+        let ValidatedCommand::Execute(args) = cli.into_validated().expect("validate execute")
+        else {
+            panic!("expected Execute variant");
+        };
+
+        assert_eq!(args.plan, PathBuf::from("plan.json"));
+        assert!(args.dry_run);
+        assert_eq!(args.space_margin_mb, 250);
+        assert_eq!(args.log, PathBuf::from("execution_log.jsonl"));
+        assert_eq!(args.report, PathBuf::from("execution_report.md"));
+    }
+}
