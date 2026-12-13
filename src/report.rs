@@ -436,6 +436,7 @@ mod tests {
             title: Some("Shine On".to_string()),
             album: Some("Wish You Were Here".to_string()),
             artists: vec!["Pink Floyd".to_string()],
+            duration_ms: None,
         });
 
         catalog.ignored_summary.total_files = 1;

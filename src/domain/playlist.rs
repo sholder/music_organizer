@@ -28,4 +28,6 @@ pub struct TakeoutMetadataEntry {
     pub title: Option<String>,
     pub album: Option<String>,
     pub artists: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }

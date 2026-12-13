@@ -108,6 +108,12 @@ fn stage1_analyze_e2e_multi_root_read_only_and_deterministic() {
         make_valid_wav_bytes(4_410),
     )
     .unwrap();
+    // Extensionless Takeout audio export (detected via magic bytes)
+    std::fs::write(
+        t1_uploads.join("The Innsmouth Look"),
+        make_valid_mp3_bytes(6),
+    )
+    .unwrap();
 
     // 2-section playlist with prelude Title
     std::fs::write(
@@ -147,8 +153,8 @@ zPUA2RB6EOg,Shine On You Crazy Diamond,Wish You Were Here,Pink Floyd,
     std::fs::write(
         t1_meta.join("music uploads metadata.csv"),
         "\
-Song Title,Album Title,Artist Name 1
-Mystery Track,Unknown Tapes,Anonymous
+Song Title,Album Title,Artist Name 1,Artist Name 2,Duration
+Mystery Track,Unknown Tapes,Anonymous,,1m59.536s
 ",
     )
     .unwrap();
@@ -243,8 +249,11 @@ Mystery Track,Unknown Tapes,Anonymous
     assert_eq!(catalog1.roots[2].role, SourceRole::ExistingLibrary);
     assert_eq!(catalog1.roots[3].role, SourceRole::ExistingUnifiedTarget);
 
-    // 5 valid audio files (Shine On x2, mystery_track.wav, Speak To Me x2)
-    assert_eq!(catalog1.audio_files.len(), 5);
+    // 6 valid audio files (Shine On x2, mystery_track.wav, The Innsmouth Look, Speak To Me x2)
+    assert_eq!(catalog1.audio_files.len(), 6);
+    assert!(catalog1.audio_files.iter().any(|f| {
+        f.original_filename == "The Innsmouth Look" && f.properties.format == AudioFormat::Mp3
+    }));
     let shine_entry = catalog1
         .audio_files
         .iter()
@@ -289,8 +298,14 @@ Mystery Track,Unknown Tapes,Anonymous
     assert!(names.contains(&"Late Night Classics"));
     assert!(names.contains(&"Favorites"));
 
-    // Companion metadata
+    // Companion metadata (including parsed Duration from music uploads metadata.csv)
     assert_eq!(catalog1.takeout_metadata.len(), 3);
+    assert!(
+        catalog1
+            .takeout_metadata
+            .iter()
+            .any(|m| m.title.as_deref() == Some("Mystery Track") && m.duration_ms == Some(119_536))
+    );
 
     // Ignored boilerplate (archive_browser.html + assets/logo.png)
     assert_eq!(catalog1.ignored_summary.total_files, 2);

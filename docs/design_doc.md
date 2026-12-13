@@ -216,7 +216,8 @@ Readers reject any mismatched version with a clear error message.
 - `playlists: Vec<PlaylistRecord>` (`root_id`, `rel_path`, `playlist_name`,
   `entries: Vec<PlaylistEntry>`)
 - `takeout_metadata: Vec<TakeoutMetadataEntry>` (`source_csv_rel`,
-  `video_id: Option<VideoId>`, `title`, `album`, `artists: Vec<String>`)
+  `video_id: Option<VideoId>`, `title`, `album`, `artists: Vec<String>`,
+  `duration_ms: Option<u64>`)
 - `ignored_summary: IgnoredSummary` (counts by extension/category and total
   bytes)
 - `errors: Vec<AnalysisError>` (corrupt/unreadable audio files, malformed CSV
@@ -299,7 +300,8 @@ completed copy.
    `ignored_summary` / `errors`).
 1. **Classification Rules**:
    - Extension match (case-insensitive) for audio formats: `mp3`, `flac`, `m4a`,
-     `aac`, `ogg`, `opus`, `wav`.
+     `aac`, `ogg`, `opus`, `wav`, plus read-only `lofty` magic-byte fallback for
+     extensionless files (catching Takeout uploads exported without `.mp3`).
    - Album art (`jpg`, `jpeg`, `png`): classified as `AlbumArt` only when inside
      a directory that also contains at least one audio file (so stray Takeout
      HTML assets are ignored rather than copied).

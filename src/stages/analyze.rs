@@ -351,6 +351,7 @@ fn sort_catalog_deterministically(catalog: &mut AnalysisCatalog) {
             &a.title,
             &a.album,
             &a.artists,
+            &a.duration_ms,
         )
             .cmp(&(
                 &b.source_csv_rel,
@@ -358,6 +359,7 @@ fn sort_catalog_deterministically(catalog: &mut AnalysisCatalog) {
                 &b.title,
                 &b.album,
                 &b.artists,
+                &b.duration_ms,
             ))
     });
     catalog.errors.sort_by(|a, b| {

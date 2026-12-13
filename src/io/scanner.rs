@@ -7,6 +7,7 @@ use crate::domain::analysis::{AnalysisError, AnalysisErrorKind, IgnoredSummary};
 use crate::domain::audio::AudioFormat;
 use crate::domain::ids::{RelativePath, SourceRootId};
 
+use super::audio_probe;
 use super::csv_parser::{self, CsvKind};
 
 /// Discovered supported audio file awaiting hashing and tag probing.
@@ -49,6 +50,7 @@ pub struct ScannedRoot {
 struct RegularFileEntry {
     rel_path: RelativePath,
     abs_path: PathBuf,
+    content_detected_format: Option<AudioFormat>,
 }
 
 /// Deterministically scans `root_path` read-only without following symlinks and
@@ -133,14 +135,37 @@ pub fn scan_root(root_id: &SourceRootId, root_path: &Path) -> ScannedRoot {
         }
 
         let file_name = rel_path.file_name().unwrap_or_default();
-        if !is_apple_double(file_name)
-            && let Some(ext) = rel_path.extension()
-            && AudioFormat::from_extension(ext).is_some()
-        {
-            audio_directories.insert(rel_path.parent());
+        let mut content_detected_format = None;
+        if !is_apple_double(file_name) && !is_macos_metadata_file(file_name) {
+            if let Some(ext) = rel_path.extension() {
+                if AudioFormat::from_extension(ext).is_some() {
+                    audio_directories.insert(rel_path.parent());
+                }
+            } else {
+                match audio_probe::detect_audio_format_by_content(&abs_path) {
+                    Ok(Some(format)) => {
+                        content_detected_format = Some(format);
+                        audio_directories.insert(rel_path.parent());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        result.errors.push(AnalysisError {
+                            root_id: root_id.clone(),
+                            rel_path,
+                            kind: AnalysisErrorKind::Io,
+                            message: format!("failed to inspect extensionless file: {err}"),
+                        });
+                        continue;
+                    }
+                }
+            }
         }
 
-        regular_files.push(RegularFileEntry { rel_path, abs_path });
+        regular_files.push(RegularFileEntry {
+            rel_path,
+            abs_path,
+            content_detected_format,
+        });
     }
 
     for file in regular_files {
@@ -153,6 +178,21 @@ pub fn scan_root(root_id: &SourceRootId, root_path: &Path) -> ScannedRoot {
                 &file.abs_path,
                 Some("appledouble"),
             );
+            continue;
+        }
+
+        if let Some(format) = file.content_detected_format {
+            let parent_folder_name = file
+                .rel_path
+                .parent()
+                .and_then(|p| p.file_name().map(str::to_string));
+            result.audio_files.push(DiscoveredAudio {
+                rel_path: file.rel_path,
+                abs_path: file.abs_path,
+                format,
+                parent_folder_name,
+                original_filename,
+            });
             continue;
         }
 
@@ -232,6 +272,10 @@ pub fn scan_root(root_id: &SourceRootId, root_path: &Path) -> ScannedRoot {
 
 fn is_apple_double(file_name: &str) -> bool {
     file_name.starts_with("._")
+}
+
+fn is_macos_metadata_file(file_name: &str) -> bool {
+    matches!(file_name, "Icon\r" | ".DS_Store")
 }
 
 fn is_album_art_extension(lower_ext: &str) -> bool {
@@ -446,6 +490,47 @@ mod tests {
                 .get("jpg")
                 .map(|s| s.file_count),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn scan_root_detects_extensionless_audio_via_magic_bytes_and_ignores_icon_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uploads = dir.path().join("uploads");
+        std::fs::create_dir_all(&uploads).unwrap();
+
+        // Valid MP3 frame bytes with no file extension (e.g. Takeout export quirk)
+        let mut mp3_bytes = Vec::new();
+        let mut frame = vec![0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        frame[3] = 0x00;
+        for _ in 0..4 {
+            mp3_bytes.extend_from_slice(&frame);
+        }
+        std::fs::write(uploads.join("The Innsmouth Look"), &mp3_bytes).unwrap();
+        // macOS custom folder Icon\r and plain text README without extension
+        std::fs::write(uploads.join("Icon\r"), b"").unwrap();
+        std::fs::write(uploads.join("README"), b"notes").unwrap();
+
+        let root_id = SourceRootId::new("takeout-1").unwrap();
+        let scanned = scan_root(&root_id, dir.path());
+
+        assert!(scanned.errors.is_empty());
+        assert_eq!(scanned.audio_files.len(), 1);
+        assert_eq!(
+            scanned.audio_files[0].rel_path.as_str(),
+            "uploads/The Innsmouth Look"
+        );
+        assert_eq!(scanned.audio_files[0].format, AudioFormat::Mp3);
+        assert_eq!(
+            scanned
+                .ignored_summary
+                .by_extension
+                .get("(none)")
+                .map(|s| s.file_count),
+            Some(2)
         );
     }
 }

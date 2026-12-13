@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, ItemValue, Tag};
 use thiserror::Error;
@@ -25,6 +25,34 @@ pub enum AudioProbeError {
 pub struct AudioProbeResult {
     pub properties: AudioProperties,
     pub tags: AudioTags,
+}
+
+/// Attempts to identify a supported [`AudioFormat`] from file magic bytes
+/// without relying on a filename extension (used for extensionless Takeout
+/// exports such as `The Innsmouth Look`).
+///
+/// Returns `Ok(None)` for non-audio or empty files, and `Err` only on genuine
+/// filesystem I/O errors.
+pub fn detect_audio_format_by_content(path: &Path) -> Result<Option<AudioFormat>, std::io::Error> {
+    let file = File::open(path)?;
+    match Probe::new(BufReader::new(file)).guess_file_type() {
+        Ok(probe) => Ok(probe.file_type().and_then(map_lofty_file_type)),
+        Err(err) if is_real_io_error(&err) => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+fn map_lofty_file_type(file_type: FileType) -> Option<AudioFormat> {
+    match file_type {
+        FileType::Mpeg => Some(AudioFormat::Mp3),
+        FileType::Flac => Some(AudioFormat::Flac),
+        FileType::Mp4 => Some(AudioFormat::M4a),
+        FileType::Aac => Some(AudioFormat::Aac),
+        FileType::Vorbis => Some(AudioFormat::Ogg),
+        FileType::Opus => Some(AudioFormat::Opus),
+        FileType::Wav => Some(AudioFormat::Wav),
+        _ => None,
+    }
 }
 
 /// Probes an audio file read-only to extract technical properties and embedded tags.
@@ -331,5 +359,32 @@ mod tests {
             probe_audio_file(&missing, AudioFormat::Mp3),
             Err(AudioProbeError::Io(_))
         ));
+    }
+
+    #[test]
+    fn detect_audio_format_by_content_identifies_extensionless_audio_and_ignores_non_audio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let extless_mp3 = dir.path().join("The Innsmouth Look");
+        std::fs::write(&extless_mp3, make_valid_mp3_bytes(4)).unwrap();
+        assert_eq!(
+            detect_audio_format_by_content(&extless_mp3).unwrap(),
+            Some(AudioFormat::Mp3)
+        );
+
+        let extless_wav = dir.path().join("Untitled Track");
+        std::fs::write(&extless_wav, make_valid_wav_bytes(4_410)).unwrap();
+        assert_eq!(
+            detect_audio_format_by_content(&extless_wav).unwrap(),
+            Some(AudioFormat::Wav)
+        );
+
+        let icon_file = dir.path().join("Icon\r");
+        std::fs::write(&icon_file, b"").unwrap();
+        assert_eq!(detect_audio_format_by_content(&icon_file).unwrap(), None);
+
+        let plain_text = dir.path().join("README");
+        std::fs::write(&plain_text, b"just plain text").unwrap();
+        assert_eq!(detect_audio_format_by_content(&plain_text).unwrap(), None);
     }
 }
