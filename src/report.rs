@@ -4,6 +4,9 @@ use std::fmt::Write as _;
 use crate::domain::analysis::{AnalysisCatalog, AnalysisErrorKind};
 use crate::domain::audio::{AudioFormat, CoreTagField, QualityTier};
 use crate::domain::ids::{ContentHash, SourceRootId, VideoId};
+use crate::domain::plan::{
+    CollisionReason, CopyKind, InferenceSource, InferredSuggestions, MigrationPlan,
+};
 use crate::domain::source::SourceRole;
 
 /// Renders a deterministic, human-readable Markdown summary report for Stage 1
@@ -260,6 +263,385 @@ pub fn render_analysis_report(catalog: &AnalysisCatalog) -> String {
     }
 
     out
+}
+
+/// Renders a deterministic, human-readable Markdown summary and anomaly report
+/// for Stage 2 (`plan_report.md`).
+pub fn render_plan_report(plan: &MigrationPlan) -> String {
+    let mut out = String::new();
+    let audio_ops = plan
+        .copy_operations
+        .iter()
+        .filter(|op| op.kind == CopyKind::Audio)
+        .count();
+    let art_ops = plan
+        .copy_operations
+        .iter()
+        .filter(|op| op.kind == CopyKind::AlbumArt)
+        .count();
+
+    let _ = writeln!(out, "# Stage 2 Migration Plan Report\n");
+    let _ = writeln!(out, "- **Generated At**: `{}`", plan.created_at);
+    let _ = writeln!(
+        out,
+        "- **Analysis Catalog Timestamp**: `{}`",
+        plan.analysis_created_at
+    );
+    let _ = writeln!(
+        out,
+        "- **Target Root**: {}",
+        format_md_code_cell(&plan.target_root.display().to_string())
+    );
+    let _ = writeln!(
+        out,
+        "- **Files to Copy**: `{}` (`{audio_ops}` audio, `{art_ops}` album art)",
+        plan.summary.total_files_to_copy
+    );
+    let _ = writeln!(
+        out,
+        "- **Required Target Space**: {}",
+        format_bytes(plan.summary.total_bytes_to_copy)
+    );
+    let _ = writeln!(
+        out,
+        "- **Exact Duplicate Files Skipped**: `{}`",
+        plan.summary.exact_duplicate_files_skipped
+    );
+    let _ = writeln!(
+        out,
+        "- **Already Present in Target**: `{}`",
+        plan.summary.already_in_target_count
+    );
+    let _ = writeln!(
+        out,
+        "- **Non-Identical Collisions**: `{}`",
+        plan.summary.collision_count
+    );
+    let _ = writeln!(
+        out,
+        "- **Missing-Tag Audio Files**: `{}` (`{}` routed to unsorted)",
+        plan.summary.missing_tag_count, plan.summary.unsorted_count
+    );
+    let _ = writeln!(
+        out,
+        "- **Playlists Planned**: `{}`\n",
+        plan.summary.playlists_planned
+    );
+
+    // 1. Non-Identical Collisions
+    let _ = writeln!(out, "## Non-Identical Collisions\n");
+    if plan.collisions.is_empty() {
+        let _ = writeln!(out, "None.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "| Collision ID | Reason | Target Path | Winner | Losers | Status |"
+        );
+        let _ = writeln!(out, "| --- | --- | --- | --- | --- | --- |");
+        for col in &plan.collisions {
+            let reason = match col.reason {
+                CollisionReason::SamePath => "same_path",
+                CollisionReason::CrossFormatTrack => "cross_format_track",
+            };
+            let winner_desc = format_collision_candidate(&col.winner);
+            let losers_desc = col
+                .losers
+                .iter()
+                .map(format_collision_candidate)
+                .collect::<Vec<_>>()
+                .join("; ");
+            let status = if col.keep_both {
+                "overridden (keep_both)"
+            } else if col.overridden {
+                "overridden (select_winner)"
+            } else {
+                "automatic"
+            };
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} | {} | {} | {} |",
+                format_md_code_cell(col.collision_id.as_str()),
+                reason,
+                format_md_code_cell(col.target_rel_path.as_str()),
+                escape_md_cell(&winner_desc),
+                escape_md_cell(&losers_desc),
+                status
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // 2. Split-Compilation Advisories
+    let _ = writeln!(out, "## Split-Compilation Advisories\n");
+    if plan.split_compilation_advisories.is_empty() {
+        let _ = writeln!(out, "None.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "| Source Album Folder | Tracks | Resolved Artists | Recommendation |"
+        );
+        let _ = writeln!(out, "| --- | ---: | --- | --- |");
+        for adv in &plan.split_compilation_advisories {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | Consider `album_artist` or `is_compilation = true` override |",
+                format_md_code_cell(&adv.source_album_folder),
+                adv.track_count,
+                escape_md_cell(&adv.resolved_artists.join(", "))
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // 3. Missing-Tag Files & Inferred Suggestions
+    let _ = writeln!(out, "## Missing-Tag Files & Inferred Suggestions\n");
+    if plan.missing_tag_records.is_empty() {
+        let _ = writeln!(out, "None.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "| Source Path | Missing Fields | Inferred Suggestions | Planned Target | Placement |"
+        );
+        let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
+        for rec in &plan.missing_tag_records {
+            let missing_str = rec
+                .missing_fields
+                .iter()
+                .map(|f| match f {
+                    CoreTagField::Artist => "artist",
+                    CoreTagField::Album => "album",
+                    CoreTagField::Title => "title",
+                    CoreTagField::TrackNumber => "track_number",
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suggestion_str = format_inferred_suggestions(&rec.inferred_suggestions);
+            let placement = if rec.routed_to_unsorted {
+                "unsorted"
+            } else if rec.override_applied {
+                "overridden"
+            } else {
+                "placed"
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} |",
+                format_md_code_cell(&rec.source_path.display().to_string()),
+                missing_str,
+                escape_md_cell(&suggestion_str),
+                format_md_code_cell(rec.planned_target_rel.as_str()),
+                placement
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // 4. Playlist Match Summary
+    let _ = writeln!(out, "## Playlists\n");
+    if plan.playlists.is_empty() {
+        let _ = writeln!(out, "No playlists planned.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "| Playlist | Output Path | Matched | Unmatched | Unresolved IDs | Ambiguous |"
+        );
+        let _ = writeln!(out, "| --- | --- | ---: | ---: | ---: | ---: |");
+        for pl in &plan.playlists {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} |",
+                escape_md_cell(&pl.playlist_name),
+                format_md_code_cell(pl.target_rel_path.as_str()),
+                pl.matched_entries.len(),
+                pl.unmatched_entries.len(),
+                pl.unresolved_video_ids.len(),
+                pl.ambiguous_entries.len()
+            );
+        }
+        let _ = writeln!(out);
+
+        // Actionable playlist anomaly details
+        let has_ambiguous = plan
+            .playlists
+            .iter()
+            .any(|p| !p.ambiguous_entries.is_empty());
+        if has_ambiguous {
+            let _ = writeln!(out, "### Ambiguous Playlist Matches\n");
+            let _ = writeln!(out, "| Playlist | Video ID | Track | Candidate Targets |");
+            let _ = writeln!(out, "| --- | --- | --- | --- |");
+            for pl in &plan.playlists {
+                for amb in &pl.ambiguous_entries {
+                    let track_label = format!(
+                        "{} - {}",
+                        amb.artists.first().map(String::as_str).unwrap_or("?"),
+                        amb.title.as_deref().unwrap_or("?")
+                    );
+                    let candidates = amb
+                        .candidate_targets
+                        .iter()
+                        .map(|c| format_md_code_cell(c.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | {} | {} |",
+                        escape_md_cell(&pl.playlist_name),
+                        format_md_code_cell(amb.video_id.as_str()),
+                        escape_md_cell(&track_label),
+                        candidates
+                    );
+                }
+            }
+            let _ = writeln!(out);
+        }
+
+        let mut unresolved_by_vid: BTreeMap<&VideoId, BTreeSet<&str>> = BTreeMap::new();
+        for pl in &plan.playlists {
+            for vid in &pl.unresolved_video_ids {
+                unresolved_by_vid
+                    .entry(vid)
+                    .or_default()
+                    .insert(pl.playlist_name.as_str());
+            }
+        }
+        if !unresolved_by_vid.is_empty() {
+            let _ = writeln!(out, "### Unresolved Playlist Video IDs\n");
+            let _ = writeln!(out, "| Video ID | Playlists |");
+            let _ = writeln!(out, "| --- | --- |");
+            for (vid, pls) in unresolved_by_vid {
+                let pl_list: Vec<&str> = pls.into_iter().collect();
+                let _ = writeln!(
+                    out,
+                    "| {} | {} |",
+                    format_md_code_cell(vid.as_str()),
+                    escape_md_cell(&pl_list.join(", "))
+                );
+            }
+            let _ = writeln!(out);
+        }
+
+        let has_unmatched = plan
+            .playlists
+            .iter()
+            .any(|p| !p.unmatched_entries.is_empty());
+        if has_unmatched {
+            let _ = writeln!(out, "### Unmatched Local Playlist Entries\n");
+            let _ = writeln!(out, "| Playlist | Video ID | Artist | Title | Album |");
+            let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
+            for pl in &plan.playlists {
+                for entry in &pl.unmatched_entries {
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | {} | {} | {} |",
+                        escape_md_cell(&pl.playlist_name),
+                        format_md_code_cell(entry.video_id.as_str()),
+                        escape_md_cell(entry.artists.first().map(String::as_str).unwrap_or("—")),
+                        escape_md_cell(entry.title.as_deref().unwrap_or("—")),
+                        escape_md_cell(entry.album.as_deref().unwrap_or("—"))
+                    );
+                }
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    // 5. Exact Duplicates & Already-in-Target Summary
+    let _ = writeln!(out, "## Deduplication & Incremental Target Summary\n");
+    let _ = writeln!(
+        out,
+        "- **Exact Duplicate Groups Collapsed**: {}",
+        plan.skipped_exact_duplicates.len()
+    );
+    let _ = writeln!(
+        out,
+        "- **Redundant Copies Skipped**: {}",
+        plan.summary.exact_duplicate_files_skipped
+    );
+    let _ = writeln!(
+        out,
+        "- **Files Already Present in Target**: {}\n",
+        plan.summary.already_in_target_count
+    );
+
+    out
+}
+
+fn format_collision_candidate(cand: &crate::domain::plan::CollisionCandidate) -> String {
+    let mut specs = vec![cand.properties.format.to_string()];
+    if let Some(kbps) = cand.properties.bitrate_kbps {
+        specs.push(format!("{kbps} kbps"));
+    }
+    if let Some(hz) = cand.properties.sample_rate_hz {
+        specs.push(format!("{hz} Hz"));
+    }
+    if let Some(depth) = cand.properties.bit_depth {
+        specs.push(format!("{depth}-bit"));
+    }
+    format!(
+        "{} ({}, {})",
+        cand.source_path.display(),
+        specs.join(", "),
+        cand.content_hash.short_hex()
+    )
+}
+
+fn format_inferred_suggestions(sug: &InferredSuggestions) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref f) = sug.album_artist {
+        parts.push(format!(
+            "album_artist={} ({})",
+            f.value,
+            format_inference_source(f.source)
+        ));
+    }
+    if let Some(ref f) = sug.artist {
+        parts.push(format!(
+            "artist={} ({})",
+            f.value,
+            format_inference_source(f.source)
+        ));
+    }
+    if let Some(ref f) = sug.album {
+        parts.push(format!(
+            "album={} ({})",
+            f.value,
+            format_inference_source(f.source)
+        ));
+    }
+    if let Some(ref f) = sug.title {
+        parts.push(format!(
+            "title={} ({})",
+            f.value,
+            format_inference_source(f.source)
+        ));
+    }
+    if let Some(ref f) = sug.track_number {
+        parts.push(format!(
+            "track={} ({})",
+            f.value,
+            format_inference_source(f.source)
+        ));
+    }
+    if let Some(ref f) = sug.disc_number {
+        parts.push(format!(
+            "disc={} ({})",
+            f.value,
+            format_inference_source(f.source)
+        ));
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn format_inference_source(source: InferenceSource) -> &'static str {
+    match source {
+        InferenceSource::CompanionCsv => "csv",
+        InferenceSource::ParentFolder => "folder",
+        InferenceSource::FilenamePattern => "filename",
+    }
 }
 
 fn format_role(role: SourceRole) -> &'static str {
@@ -531,5 +913,149 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn render_plan_report_includes_required_sections_and_empty_states() {
+        let ts = Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap();
+        let plan = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        let md = render_plan_report(&plan);
+
+        let required = [
+            "# Stage 2 Migration Plan Report",
+            "## Non-Identical Collisions",
+            "## Split-Compilation Advisories",
+            "## Missing-Tag Files & Inferred Suggestions",
+            "## Playlists",
+            "## Deduplication & Incremental Target Summary",
+        ];
+        let mut missing = Vec::new();
+        for heading in required {
+            if !md.contains(heading) {
+                missing.push(heading);
+            }
+        }
+        assert!(missing.is_empty(), "missing {missing:?} in:\n{md}");
+    }
+
+    #[test]
+    fn render_plan_report_renders_populated_anomalies_and_escapes_markdown_cells() {
+        use crate::domain::ids::CollisionId;
+        use crate::domain::plan::{
+            AmbiguousPlaylistEntry, CollisionCandidate, CollisionRecord, InferredField,
+            MissingTagRecord, PlannedPlaylist, SplitCompilationAdvisory, UnmatchedPlaylistEntry,
+        };
+
+        let ts = Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap();
+        let mut plan = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        let h1 = ContentHash::from_blake3(blake3::hash(b"winner"));
+        let h2 = ContentHash::from_blake3(blake3::hash(b"loser"));
+
+        plan.collisions.push(CollisionRecord {
+            collision_id: CollisionId::from_hashes(&[h1, h2]).unwrap(),
+            reason: CollisionReason::CrossFormatTrack,
+            target_rel_path: RelativePath::new("Band/Album/01 - Song`1.flac").unwrap(),
+            winner: CollisionCandidate {
+                root_id: SourceRootId::new("takeout-1").unwrap(),
+                role: SourceRole::TakeoutExport,
+                source_path: PathBuf::from("/src/a|b.flac"),
+                content_hash: h1,
+                properties: AudioProperties {
+                    format: AudioFormat::Flac,
+                    bitrate_kbps: Some(900),
+                    sample_rate_hz: Some(48_000),
+                    bit_depth: Some(24),
+                    duration: None,
+                },
+                tags: AudioTags::default(),
+                original_target_rel: RelativePath::new("Band/Album/01 - Song`1.flac").unwrap(),
+            },
+            losers: vec![CollisionCandidate {
+                root_id: SourceRootId::new("existing-1").unwrap(),
+                role: SourceRole::ExistingLibrary,
+                source_path: PathBuf::from("/src/c.mp3"),
+                content_hash: h2,
+                properties: AudioProperties {
+                    format: AudioFormat::Mp3,
+                    bitrate_kbps: Some(320),
+                    sample_rate_hz: Some(44_100),
+                    bit_depth: None,
+                    duration: None,
+                },
+                tags: AudioTags::default(),
+                original_target_rel: RelativePath::new("Band/Album/01 - Song`1.mp3").unwrap(),
+            }],
+            overridden: false,
+            keep_both: false,
+        });
+        plan.split_compilation_advisories
+            .push(SplitCompilationAdvisory {
+                source_album_folder: "OST|Vol 1".to_string(),
+                resolved_artists: vec!["Artist A".into(), "Artist B".into()],
+                track_count: 2,
+            });
+        plan.missing_tag_records.push(MissingTagRecord {
+            source_path: PathBuf::from("/src/untagged`track.mp3"),
+            content_hash: h2,
+            missing_fields: vec![CoreTagField::Artist, CoreTagField::Album],
+            existing_tags: AudioTags::default(),
+            inferred_suggestions: InferredSuggestions {
+                artist: Some(InferredField {
+                    value: "Inferred|Band".into(),
+                    source: InferenceSource::CompanionCsv,
+                }),
+                ..InferredSuggestions::default()
+            },
+            planned_target_rel: RelativePath::new("_Unsorted/untagged`track.mp3").unwrap(),
+            routed_to_unsorted: true,
+            override_applied: false,
+        });
+        plan.playlists.push(PlannedPlaylist {
+            playlist_name: "Mix|1".to_string(),
+            target_rel_path: RelativePath::new("Playlists/Mix_1.m3u8").unwrap(),
+            matched_entries: Vec::new(),
+            unmatched_entries: vec![UnmatchedPlaylistEntry {
+                video_id: VideoId::new("vidStream").unwrap(),
+                title: Some("Cloud Song".into()),
+                album: Some("Cloud Album".into()),
+                artists: vec!["Cloud Artist".into()],
+            }],
+            unresolved_video_ids: vec![VideoId::new("vidUnres").unwrap()],
+            ambiguous_entries: vec![AmbiguousPlaylistEntry {
+                video_id: VideoId::new("vidAmb").unwrap(),
+                title: Some("Dup".into()),
+                album: None,
+                artists: vec!["Band".into()],
+                candidate_targets: vec![
+                    RelativePath::new("Band/A/01 - Dup.mp3").unwrap(),
+                    RelativePath::new("Band/B/01 - Dup.mp3").unwrap(),
+                ],
+            }],
+        });
+
+        let md = render_plan_report(&plan);
+        let expected = [
+            "48000 Hz",
+            "24-bit",
+            &h1.short_hex(),
+            "``Band/Album/01 - Song`1.flac``",
+            "/src/a\\|b.flac",
+            "`OST\\|Vol 1`",
+            "Inferred\\|Band (csv)",
+            "### Ambiguous Playlist Matches",
+            "`vidAmb`",
+            "`Band/A/01 - Dup.mp3`",
+            "### Unresolved Playlist Video IDs",
+            "`vidUnres`",
+            "### Unmatched Local Playlist Entries",
+            "`vidStream`",
+        ];
+        let mut missing = Vec::new();
+        for snippet in expected {
+            if !md.contains(snippet) {
+                missing.push(snippet);
+            }
+        }
+        assert!(missing.is_empty(), "missing {missing:?} in:\n{md}");
     }
 }

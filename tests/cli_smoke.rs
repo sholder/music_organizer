@@ -57,17 +57,28 @@ fn analyze_with_nonexistent_source_exits_with_code_2() {
 }
 
 #[test]
-fn valid_unimplemented_subcommand_exits_with_code_1() {
+fn plan_with_missing_analysis_file_exits_with_code_2() {
     let output = bin()
         .args([
             "plan",
             "--analysis",
-            "analysis.json",
+            "definitely_missing_analysis.json",
             "--target-root",
             "Unified",
         ])
         .output()
         .expect("run plan");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to read input file"));
+}
+
+#[test]
+fn valid_unimplemented_subcommand_exits_with_code_1() {
+    let output = bin()
+        .args(["execute", "--plan", "plan.json"])
+        .output()
+        .expect("run execute");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("not yet implemented"));

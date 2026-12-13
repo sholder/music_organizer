@@ -1,0 +1,744 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use unicode_normalization::UnicodeNormalization;
+
+use crate::domain::audio::{AudioFormat, DiscNumber, TrackNumber};
+use crate::domain::plan::{InferenceSource, InferredField, InferredSuggestions};
+use crate::domain::playlist::TakeoutMetadataEntry;
+use crate::domain::source::{AudioFileRecord, SourceRole};
+use crate::domain::time::TrackDuration;
+
+/// Duration tolerance used to disambiguate companion CSV rows sharing a song title.
+pub const DURATION_MATCH_TOLERANCE: Duration = Duration::from_secs(2);
+
+/// Normalizes a title, artist, album, or filename stem into a canonical
+/// comparison key (Unicode NFC, lowercase, `&` -> `and`, punctuation and `_`
+/// collapsed to single spaces).
+pub fn normalize_match_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+
+    for ch in raw.nfc() {
+        if ch == '&' {
+            if !prev_space {
+                out.push(' ');
+            }
+            out.push_str("and ");
+            prev_space = true;
+            continue;
+        }
+
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Strips a trailing supported audio extension (case-insensitive) from a filename.
+pub fn strip_audio_extension(filename: &str) -> &str {
+    let Some(dot_idx) = filename.rfind('.') else {
+        return filename;
+    };
+    if dot_idx == 0 || dot_idx + 1 >= filename.len() {
+        return filename;
+    }
+    let ext = &filename[dot_idx + 1..];
+    if AudioFormat::from_extension(ext).is_some() {
+        &filename[..dot_idx]
+    } else {
+        filename
+    }
+}
+
+/// Strips up to two repeated audio extensions (handling Takeout exports like
+/// `Song.MP3.mp3`).
+fn strip_repeated_audio_extensions(filename: &str) -> &str {
+    let first = strip_audio_extension(filename);
+    strip_audio_extension(first)
+}
+
+/// In-memory index over companion Takeout metadata CSV entries keyed by
+/// normalized song title.
+#[derive(Debug, Clone, Default)]
+pub struct CompanionCsvIndex {
+    by_title: BTreeMap<String, Vec<TakeoutMetadataEntry>>,
+}
+
+impl CompanionCsvIndex {
+    /// Builds an index from Stage 1 `takeout_metadata` records.
+    pub fn build(entries: &[TakeoutMetadataEntry]) -> Self {
+        let mut by_title: BTreeMap<String, Vec<TakeoutMetadataEntry>> = BTreeMap::new();
+        for entry in entries {
+            let Some(title) = entry.title.as_deref() else {
+                continue;
+            };
+            let key = normalize_match_key(title);
+            if key.is_empty() {
+                continue;
+            }
+            by_title.entry(key).or_default().push(entry.clone());
+        }
+        Self { by_title }
+    }
+
+    /// Finds an unambiguous companion metadata match for `candidate_title`, using
+    /// optional embedded `artist_hint` and `duration_hint` to break ties.
+    pub fn lookup(
+        &self,
+        candidate_title: &str,
+        artist_hint: Option<&str>,
+        duration_hint: Option<TrackDuration>,
+    ) -> Option<&TakeoutMetadataEntry> {
+        let key = normalize_match_key(candidate_title);
+        if key.is_empty() {
+            return None;
+        }
+        let candidates = self.by_title.get(&key)?;
+        let mut narrowed: Vec<&TakeoutMetadataEntry> = candidates.iter().collect();
+
+        // 1. Filter by embedded artist hint when present: reject contradicting artists
+        // while keeping matching artists or rows with empty artist metadata.
+        if let Some(hint) = artist_hint {
+            let norm_hint = normalize_match_key(hint);
+            if !norm_hint.is_empty() {
+                narrowed.retain(|e| {
+                    e.artists.is_empty()
+                        || e.artists
+                            .iter()
+                            .any(|a| normalize_match_key(a) == norm_hint)
+                });
+                if narrowed.is_empty() {
+                    return None;
+                }
+            }
+        }
+
+        // 2. Narrow by track duration (within +/- 2 seconds) when multiple candidates remain.
+        if narrowed.len() > 1
+            && let Some(target_dur) = duration_hint
+        {
+            let by_dur: Vec<&TakeoutMetadataEntry> = narrowed
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.duration
+                        .is_some_and(|d| d.within_tolerance(target_dur, DURATION_MATCH_TOLERANCE))
+                })
+                .collect();
+            if !by_dur.is_empty() {
+                narrowed = by_dur;
+            }
+        }
+
+        if narrowed.len() == 1 {
+            return Some(narrowed[0]);
+        }
+
+        // If multiple rows agree on primary artist + album + title, pick the richest one.
+        let first = narrowed.first()?;
+        let first_sig = entry_identity_signature(first);
+        if narrowed
+            .iter()
+            .all(|e| entry_identity_signature(e) == first_sig)
+        {
+            return narrowed
+                .into_iter()
+                .max_by_key(|e| companion_entry_richness(e));
+        }
+
+        None
+    }
+}
+
+fn companion_entry_richness(entry: &TakeoutMetadataEntry) -> (usize, usize, usize) {
+    let populated = usize::from(entry.title.is_some())
+        + usize::from(entry.album.is_some())
+        + usize::from(!entry.artists.is_empty())
+        + usize::from(entry.duration.is_some())
+        + usize::from(entry.video_id.is_some());
+    (
+        populated,
+        entry.artists.len(),
+        usize::from(entry.duration.is_some()),
+    )
+}
+
+fn entry_identity_signature(entry: &TakeoutMetadataEntry) -> (String, String, String) {
+    let title = entry
+        .title
+        .as_deref()
+        .map(normalize_match_key)
+        .unwrap_or_default();
+    let album = entry
+        .album
+        .as_deref()
+        .map(normalize_match_key)
+        .unwrap_or_default();
+    let artist = entry
+        .artists
+        .first()
+        .map(|a| normalize_match_key(a))
+        .unwrap_or_default();
+    (artist, album, title)
+}
+
+/// Parsed fields extracted from an audio filename stem.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedFilename {
+    pub disc_number: Option<DiscNumber>,
+    pub track_number: Option<TrackNumber>,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Pure filename pattern parser ordered specific-to-general:
+/// - `<Disc>-<Track> - <Title>` (e.g. `1-02 - Song.mp3`)
+/// - `<Track> - <Artist> - <Title>`
+/// - `<Track> - <Title>`, `<Track>. <Title>`, `<Track>_<Title>`, or `<0Track> <Title>`
+/// - `<Artist> - <Title>`
+pub fn parse_filename_pattern(original_filename: &str) -> ParsedFilename {
+    let stem = strip_repeated_audio_extensions(original_filename).trim();
+    if stem.is_empty() {
+        return ParsedFilename::default();
+    }
+
+    // 1. `<Disc>-<Track> - <Title>`
+    if let Some((left, right)) = stem.split_once(" - ") {
+        let left = left.trim();
+        let right = right.trim();
+        if !right.is_empty()
+            && let Some((disc_s, track_s)) = left.split_once('-')
+            && let (Some(disc), Some(track)) =
+                (parse_small_disc(disc_s), parse_small_track(track_s))
+        {
+            return ParsedFilename {
+                disc_number: Some(disc),
+                track_number: Some(track),
+                artist: None,
+                title: Some(right.to_string()),
+            };
+        }
+    }
+
+    // 2. `<Track> - <Artist> - <Title>` and `<Track> - <Title>`
+    if let Some((first, rest)) = stem.split_once(" - ")
+        && let Some(track) = parse_small_track(first.trim())
+    {
+        let rest = rest.trim();
+        if let Some((artist, title)) = rest.split_once(" - ") {
+            let artist = artist.trim();
+            let title = title.trim();
+            if !artist.is_empty() && !title.is_empty() {
+                return ParsedFilename {
+                    disc_number: None,
+                    track_number: Some(track),
+                    artist: Some(artist.to_string()),
+                    title: Some(title.to_string()),
+                };
+            }
+        }
+        if !rest.is_empty() {
+            return ParsedFilename {
+                disc_number: None,
+                track_number: Some(track),
+                artist: None,
+                title: Some(rest.to_string()),
+            };
+        }
+    }
+
+    // 3. `<Track>. <Title>`
+    if let Some((prefix, title)) = stem.split_once(". ")
+        && let Some(track) = parse_small_track(prefix.trim())
+    {
+        let title = title.trim();
+        if !title.is_empty() {
+            return ParsedFilename {
+                disc_number: None,
+                track_number: Some(track),
+                artist: None,
+                title: Some(title.to_string()),
+            };
+        }
+    }
+
+    // 4. `<Track>_<Title>` (e.g. `01_Away Rio.mp3`, `05_Interlude - The Ghost Ship.mp3`)
+    if let Some((prefix, title)) = stem.split_once('_')
+        && let Some(track) = parse_small_track(prefix.trim())
+    {
+        let title = title.trim();
+        if !title.is_empty() {
+            return ParsedFilename {
+                disc_number: None,
+                track_number: Some(track),
+                artist: None,
+                title: Some(title.to_string()),
+            };
+        }
+    }
+
+    // 5. `<0Track> <Title>` (requires leading-zero 2-digit track like `01 Song` so
+    // numeric titles like `95 m.p.h.` are never misclassified as track numbers)
+    if let Some((prefix, title)) = stem.split_once(' ')
+        && prefix.len() == 2
+        && prefix.starts_with('0')
+        && let Some(track) = parse_small_track(prefix)
+    {
+        let title = title.trim();
+        if !title.is_empty() {
+            return ParsedFilename {
+                disc_number: None,
+                track_number: Some(track),
+                artist: None,
+                title: Some(title.to_string()),
+            };
+        }
+    }
+
+    // 6. `<Artist> - <Title>`
+    if let Some((artist, title)) = stem.split_once(" - ") {
+        let artist = artist.trim();
+        let title = title.trim();
+        if !artist.is_empty() && !title.is_empty() {
+            return ParsedFilename {
+                disc_number: None,
+                track_number: None,
+                artist: Some(artist.to_string()),
+                title: Some(title.to_string()),
+            };
+        }
+    }
+
+    // 7. Fallback: bare stem as title
+    ParsedFilename {
+        disc_number: None,
+        track_number: None,
+        artist: None,
+        title: Some(stem.to_string()),
+    }
+}
+
+fn parse_small_track(raw: &str) -> Option<TrackNumber> {
+    if raw.is_empty() || raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: u16 = raw.parse().ok()?;
+    TrackNumber::new(val).ok()
+}
+
+fn parse_small_disc(raw: &str) -> Option<DiscNumber> {
+    if raw.is_empty() || raw.len() > 2 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: u16 = raw.parse().ok()?;
+    DiscNumber::new(val).ok()
+}
+
+/// Infers suggested metadata fields strictly for missing embedded tags in
+/// priority order:
+/// 1. Companion Takeout CSV correlation (`CompanionCsv`)
+/// 2. Parent `<Album>/` folder context for `ExistingLibrary` (`ParentFolder`)
+/// 3. Filename pattern parsing (`FilenamePattern`)
+pub fn infer_suggestions(
+    record: &AudioFileRecord,
+    role: SourceRole,
+    csv_index: &CompanionCsvIndex,
+) -> InferredSuggestions {
+    let mut suggestions = InferredSuggestions::default();
+    let parsed_filename = parse_filename_pattern(&record.original_filename);
+
+    let has_artist = record.tags.has_embedded_artist();
+    let has_album = non_empty(record.tags.album.as_deref()).is_some();
+    let has_title = non_empty(record.tags.title.as_deref()).is_some();
+    let has_track = record.tags.track_number.is_some();
+    let has_disc = record.tags.disc_number.is_some();
+
+    // Priority 1: Companion Takeout CSV correlation
+    let artist_hint = non_empty(record.tags.artist.as_deref())
+        .or_else(|| non_empty(record.tags.album_artist.as_deref()));
+    let mut title_candidates: Vec<&str> = Vec::new();
+    if let Some(t) = non_empty(record.tags.title.as_deref()) {
+        title_candidates.push(t);
+    }
+    let primary_stem = strip_audio_extension(&record.original_filename).trim();
+    if !primary_stem.is_empty() {
+        title_candidates.push(primary_stem);
+    }
+    let repeated_stem = strip_repeated_audio_extensions(&record.original_filename).trim();
+    if !repeated_stem.is_empty() && repeated_stem != primary_stem {
+        title_candidates.push(repeated_stem);
+    }
+    if let Some(ref parsed_title) = parsed_filename.title {
+        title_candidates.push(parsed_title.as_str());
+    }
+
+    for candidate in title_candidates {
+        if let Some(matched) = csv_index.lookup(candidate, artist_hint, record.properties.duration)
+        {
+            if !has_artist
+                && suggestions.artist.is_none()
+                && let Some(primary_artist) = matched.artists.first().map(|s| s.trim())
+                && !primary_artist.is_empty()
+            {
+                suggestions.artist = Some(InferredField {
+                    value: primary_artist.to_string(),
+                    source: InferenceSource::CompanionCsv,
+                });
+            }
+            if !has_album
+                && suggestions.album.is_none()
+                && let Some(album) = non_empty(matched.album.as_deref())
+            {
+                suggestions.album = Some(InferredField {
+                    value: album.to_string(),
+                    source: InferenceSource::CompanionCsv,
+                });
+            }
+            if !has_title
+                && suggestions.title.is_none()
+                && let Some(title) = non_empty(matched.title.as_deref())
+            {
+                suggestions.title = Some(InferredField {
+                    value: title.to_string(),
+                    source: InferenceSource::CompanionCsv,
+                });
+            }
+            break;
+        }
+    }
+
+    // Priority 2: Parent `<Album>/` folder context for ExistingLibrary sources
+    if role == SourceRole::ExistingLibrary
+        && let Some(folder) = non_empty(record.parent_folder_name.as_deref())
+    {
+        if let Some((folder_artist, folder_album)) = folder.split_once(" - ") {
+            let folder_artist = folder_artist.trim();
+            let folder_album = folder_album.trim();
+            if !folder_artist.is_empty() && !folder_album.is_empty() {
+                if !has_artist && suggestions.artist.is_none() {
+                    suggestions.artist = Some(InferredField {
+                        value: folder_artist.to_string(),
+                        source: InferenceSource::ParentFolder,
+                    });
+                }
+                if !has_album && suggestions.album.is_none() {
+                    suggestions.album = Some(InferredField {
+                        value: folder_album.to_string(),
+                        source: InferenceSource::ParentFolder,
+                    });
+                }
+            } else if !has_album && suggestions.album.is_none() {
+                suggestions.album = Some(InferredField {
+                    value: folder.to_string(),
+                    source: InferenceSource::ParentFolder,
+                });
+            }
+        } else if !has_album && suggestions.album.is_none() {
+            suggestions.album = Some(InferredField {
+                value: folder.to_string(),
+                source: InferenceSource::ParentFolder,
+            });
+        }
+    }
+
+    // Priority 3: Filename pattern parser
+    if !has_artist
+        && suggestions.artist.is_none()
+        && let Some(artist) = parsed_filename.artist
+    {
+        suggestions.artist = Some(InferredField {
+            value: artist,
+            source: InferenceSource::FilenamePattern,
+        });
+    }
+    if !has_title
+        && suggestions.title.is_none()
+        && let Some(title) = parsed_filename.title
+    {
+        suggestions.title = Some(InferredField {
+            value: title,
+            source: InferenceSource::FilenamePattern,
+        });
+    }
+    if !has_track
+        && suggestions.track_number.is_none()
+        && let Some(track) = parsed_filename.track_number
+    {
+        suggestions.track_number = Some(InferredField {
+            value: track,
+            source: InferenceSource::FilenamePattern,
+        });
+    }
+    if !has_disc
+        && suggestions.disc_number.is_none()
+        && let Some(disc) = parsed_filename.disc_number
+    {
+        suggestions.disc_number = Some(InferredField {
+            value: disc,
+            source: InferenceSource::FilenamePattern,
+        });
+    }
+
+    suggestions
+}
+
+fn non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::audio::{AudioFormat, AudioProperties, AudioTags};
+    use crate::domain::ids::{ContentHash, RelativePath, SourceRootId};
+    use crate::domain::plan::InferenceSource;
+
+    fn make_record(
+        filename: &str,
+        parent: Option<&str>,
+        tags: AudioTags,
+        duration_ms: Option<u64>,
+    ) -> AudioFileRecord {
+        let rel = match parent {
+            Some(p) => RelativePath::new(format!("{p}/{filename}")).unwrap(),
+            None => RelativePath::new(filename).unwrap(),
+        };
+        AudioFileRecord {
+            root_id: SourceRootId::new("takeout-1").unwrap(),
+            rel_path: rel,
+            size_bytes: 1024,
+            content_hash: ContentHash::from_blake3(blake3::hash(filename.as_bytes())),
+            properties: AudioProperties {
+                format: AudioFormat::Mp3,
+                bitrate_kbps: Some(320),
+                sample_rate_hz: Some(44_100),
+                bit_depth: None,
+                duration: duration_ms.map(TrackDuration::from_millis),
+            },
+            tags,
+            parent_folder_name: parent.map(str::to_string),
+            original_filename: filename.to_string(),
+        }
+    }
+
+    #[test]
+    fn normalize_match_key_unifies_takeout_underscores_punctuation_and_ampersands() {
+        let pairs = [
+            ("A Lot Of Nothing_ IX", "A Lot Of Nothing: IX"),
+            (
+                "Ain_t No Mountain High Enough",
+                "Ain't No Mountain High Enough",
+            ),
+            ("Coheed & Cambria", "Coheed And Cambria"),
+            ("\"45\"", "45"),
+            (
+                "¡Hasta Los Cobra Skulls Siempre!",
+                "Hasta Los Cobra Skulls Siempre",
+            ),
+            ("Cafe\u{0301}", "caf\u{00e9}"),
+        ];
+        let mut failures = Vec::new();
+        for (a, b) in pairs {
+            let ka = normalize_match_key(a);
+            let kb = normalize_match_key(b);
+            if ka != kb || ka.is_empty() {
+                failures.push(format!("{a:?} ({ka:?}) != {b:?} ({kb:?})"));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn parse_filename_pattern_handles_all_supported_forms_and_avoids_false_tracks() {
+        let multi = parse_filename_pattern("1-02 - Shine On.flac");
+        assert_eq!(multi.disc_number, Some(DiscNumber::new(1).unwrap()));
+        assert_eq!(multi.track_number, Some(TrackNumber::new(2).unwrap()));
+        assert_eq!(multi.title.as_deref(), Some("Shine On"));
+
+        let track_artist_title = parse_filename_pattern("03 - Pink Floyd - Time.mp3");
+        assert_eq!(
+            track_artist_title.track_number,
+            Some(TrackNumber::new(3).unwrap())
+        );
+        assert_eq!(track_artist_title.artist.as_deref(), Some("Pink Floyd"));
+        assert_eq!(track_artist_title.title.as_deref(), Some("Time"));
+
+        let underscore = parse_filename_pattern("01_Away Rio.mp3");
+        assert_eq!(underscore.track_number, Some(TrackNumber::new(1).unwrap()));
+        assert_eq!(underscore.title.as_deref(), Some("Away Rio"));
+
+        let underscore_dash = parse_filename_pattern("05_Interlude - The Ghost Ship.mp3");
+        assert_eq!(
+            underscore_dash.track_number,
+            Some(TrackNumber::new(5).unwrap())
+        );
+        assert_eq!(
+            underscore_dash.title.as_deref(),
+            Some("Interlude - The Ghost Ship")
+        );
+
+        let double_ext = parse_filename_pattern("(Black_Sheep) - This Or That.MP3.mp3");
+        assert_eq!(double_ext.track_number, None);
+        assert_eq!(double_ext.artist.as_deref(), Some("(Black_Sheep)"));
+        assert_eq!(double_ext.title.as_deref(), Some("This Or That"));
+
+        // Numeric titles like "95 m.p.h..mp3" or "1,000,000.mp3" must NOT be parsed as track numbers
+        let mph = parse_filename_pattern("95 m.p.h..mp3");
+        assert_eq!(mph.track_number, None);
+        assert_eq!(mph.title.as_deref(), Some("95 m.p.h."));
+
+        let million = parse_filename_pattern("1,000,000.mp3");
+        assert_eq!(million.track_number, None);
+        assert_eq!(million.title.as_deref(), Some("1,000,000"));
+    }
+
+    #[test]
+    fn infer_suggestions_correlates_takeout_csv_and_disambiguates_by_duration() {
+        let entries = vec![
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("A Lot Of Nothing: IX".to_string()),
+                album: Some("In Keeping Secrets Of Silent Earth: 3".to_string()),
+                artists: vec![
+                    "Coheed & Cambria".to_string(),
+                    "Coheed And Cambria".to_string(),
+                ],
+                duration: Some(TrackDuration::from_millis(6_037)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Bad Luck".to_string()),
+                album: Some("Album Short".to_string()),
+                artists: vec!["Band A".to_string()],
+                duration: Some(TrackDuration::from_millis(120_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Bad Luck".to_string()),
+                album: Some("Album Long".to_string()),
+                artists: vec!["Band B".to_string()],
+                duration: Some(TrackDuration::from_millis(240_000)),
+            },
+        ];
+        let index = CompanionCsvIndex::build(&entries);
+
+        // Sanitized underscore filename matches colon title in CSV
+        let rec1 = make_record(
+            "A Lot Of Nothing_ IX.mp3",
+            Some("music (library and uploads)"),
+            AudioTags::default(),
+            Some(6_100),
+        );
+        let sug1 = infer_suggestions(&rec1, SourceRole::TakeoutExport, &index);
+        assert_eq!(
+            sug1.artist.as_ref().map(|f| (f.value.as_str(), f.source)),
+            Some(("Coheed & Cambria", InferenceSource::CompanionCsv))
+        );
+        assert_eq!(
+            sug1.album.as_ref().map(|f| (f.value.as_str(), f.source)),
+            Some((
+                "In Keeping Secrets Of Silent Earth: 3",
+                InferenceSource::CompanionCsv
+            ))
+        );
+        assert_eq!(
+            sug1.title.as_ref().map(|f| (f.value.as_str(), f.source)),
+            Some(("A Lot Of Nothing: IX", InferenceSource::CompanionCsv))
+        );
+
+        // Duplicate song title disambiguated via TrackDuration (~240s matches Band B)
+        let rec2 = make_record(
+            "Bad Luck.mp3",
+            Some("uploads"),
+            AudioTags::default(),
+            Some(240_500),
+        );
+        let sug2 = infer_suggestions(&rec2, SourceRole::TakeoutExport, &index);
+        assert_eq!(
+            sug2.artist.as_ref().map(|f| f.value.as_str()),
+            Some("Band B")
+        );
+        assert_eq!(
+            sug2.album.as_ref().map(|f| f.value.as_str()),
+            Some("Album Long")
+        );
+    }
+
+    #[test]
+    fn companion_csv_lookup_rejects_contradicting_artist_hint_and_picks_richest_duplicate() {
+        let entries = vec![
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music library songs.csv").unwrap(),
+                video_id: None,
+                title: Some("Common Song".to_string()),
+                album: Some("Band A Album".to_string()),
+                artists: vec!["Band A".to_string()],
+                duration: None,
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: Some(crate::domain::ids::VideoId::new("vidRich").unwrap()),
+                title: Some("Common Song".to_string()),
+                album: Some("Band A Album".to_string()),
+                artists: vec!["Band A".to_string(), "Member 1".to_string()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+        ];
+        let index = CompanionCsvIndex::build(&entries);
+
+        // Contradicting embedded artist must NOT return Band A's album
+        assert!(index.lookup("Common Song", Some("Band B"), None).is_none());
+
+        // Matching artist with identical-identity duplicates picks the richest row
+        let best = index
+            .lookup("Common Song", Some("Band A"), None)
+            .expect("matching artist succeeds");
+        assert_eq!(best.duration, Some(TrackDuration::from_millis(180_000)));
+        assert_eq!(best.artists.len(), 2);
+    }
+
+    #[test]
+    fn infer_suggestions_uses_existing_library_parent_folder_and_preserves_embedded_tags() {
+        let index = CompanionCsvIndex::default();
+        let rec = make_record(
+            "04 - Time.mp3",
+            Some("Pink Floyd - Dark Side of the Moon"),
+            AudioTags {
+                title: Some("Time (Remastered)".to_string()),
+                ..AudioTags::default()
+            },
+            Some(420_000),
+        );
+
+        let sug = infer_suggestions(&rec, SourceRole::ExistingLibrary, &index);
+        assert_eq!(
+            sug.artist.as_ref().map(|f| (f.value.as_str(), f.source)),
+            Some(("Pink Floyd", InferenceSource::ParentFolder))
+        );
+        assert_eq!(
+            sug.album.as_ref().map(|f| (f.value.as_str(), f.source)),
+            Some(("Dark Side of the Moon", InferenceSource::ParentFolder))
+        );
+        assert_eq!(
+            sug.track_number.as_ref().map(|f| (f.value.get(), f.source)),
+            Some((4, InferenceSource::FilenamePattern))
+        );
+        // Embedded title already exists -> no title suggestion emitted
+        assert_eq!(sug.title, None);
+    }
+}

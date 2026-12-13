@@ -17,15 +17,71 @@ pub fn sanitize_segment(raw: &str) -> String {
 /// Sanitizes a filename from its stem and extension, ensuring the combined
 /// UTF-8 byte length (including `.ext`) never exceeds [`MAX_SEGMENT_BYTES`].
 pub fn sanitize_filename(stem: &str, ext: &str) -> String {
-    let cleaned_ext = sanitize_extension(ext);
-    if cleaned_ext.is_empty() {
-        return sanitize_segment(stem);
-    }
+    sanitize_filename_with_suffix(stem, "", ext)
+}
 
-    let suffix_len = 1 + cleaned_ext.len();
-    let stem_budget = MAX_SEGMENT_BYTES.saturating_sub(suffix_len).max(1);
-    let sanitized_stem = sanitize_segment_with_budget(stem, stem_budget);
-    format!("{sanitized_stem}.{cleaned_ext}")
+/// Sanitizes a filename from its stem, an optional disambiguation `suffix`
+/// (such as `" (2)"`), and an extension, reserving UTF-8 byte budget for both
+/// `suffix` and `.ext` before truncating `stem` so disambiguation suffixes are
+/// never stripped off long filenames.
+pub fn sanitize_filename_with_suffix(stem: &str, suffix: &str, ext: &str) -> String {
+    let cleaned_ext = sanitize_extension(ext);
+    let cleaned_suffix = sanitize_inline_suffix(suffix);
+
+    let ext_bytes = if cleaned_ext.is_empty() {
+        0
+    } else {
+        1 + cleaned_ext.len()
+    };
+    let reserved = cleaned_suffix.len().saturating_add(ext_bytes);
+    let stem_budget = MAX_SEGMENT_BYTES.saturating_sub(reserved).max(1);
+
+    let base_stem = if cleaned_suffix.is_empty() {
+        sanitize_segment_with_budget(stem, stem_budget)
+    } else {
+        let mut s = sanitize_segment_with_budget(stem, stem_budget);
+        while s.ends_with([' ', '.']) {
+            s.pop();
+        }
+        if s.is_empty() { "_".to_string() } else { s }
+    };
+
+    let combined_stem = if cleaned_suffix.is_empty() {
+        base_stem
+    } else {
+        let candidate = format!("{base_stem}{cleaned_suffix}");
+        if is_windows_reserved_segment(&candidate) {
+            let prefixed = format!("_{candidate}");
+            if prefixed.len() + ext_bytes <= MAX_SEGMENT_BYTES {
+                prefixed
+            } else {
+                let smaller_budget = stem_budget.saturating_sub(1).max(1);
+                let shorter = sanitize_segment_with_budget(stem, smaller_budget);
+                format!("_{shorter}{cleaned_suffix}")
+            }
+        } else {
+            candidate
+        }
+    };
+
+    if cleaned_ext.is_empty() {
+        combined_stem
+    } else {
+        format!("{combined_stem}.{cleaned_ext}")
+    }
+}
+
+fn sanitize_inline_suffix(suffix: &str) -> String {
+    let mut out = String::with_capacity(suffix.len());
+    for ch in suffix.nfc() {
+        if is_illegal_char(ch) {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_end_matches([' ', '.']);
+    truncate_utf8(trimmed, 32).to_string()
 }
 
 fn sanitize_extension(ext: &str) -> String {
@@ -382,6 +438,23 @@ mod tests {
             "01 - Song_ Live_.mp3"
         );
         assert_eq!(sanitize_filename("...", "wav"), "_.wav");
+    }
+
+    #[test]
+    fn sanitize_filename_with_suffix_preserves_suffix_on_overlong_stems() {
+        let long_ascii = "a".repeat(220);
+        let f2 = sanitize_filename_with_suffix(&long_ascii, " (2)", "mp3");
+        let f3 = sanitize_filename_with_suffix(&long_ascii, " (3)", "mp3");
+        assert!(f2.len() <= MAX_SEGMENT_BYTES);
+        assert!(f3.len() <= MAX_SEGMENT_BYTES);
+        assert!(f2.ends_with(" (2).mp3"));
+        assert!(f3.ends_with(" (3).mp3"));
+        assert_ne!(f2, f3);
+
+        let long_utf8 = "あ".repeat(100);
+        let u2 = sanitize_filename_with_suffix(&long_utf8, " (2)", "m3u8");
+        assert!(u2.len() <= MAX_SEGMENT_BYTES);
+        assert!(u2.ends_with(" (2).m3u8"));
     }
 
     #[test]

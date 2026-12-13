@@ -2,10 +2,11 @@
 
 ## Project Status
 
-- **Active Phase**: Ready for Phase 4 (Stage 2: `plan` & Overrides)
-- **Unit Tests**: `86 passed; 0 failed` (`src/lib.rs`), plus
-  `13 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
-  `tests/stage1_analyze.rs`, `tests/write_boundary_audit.rs`) via `just test`
+- **Active Phase**: Ready for Phase 5 (Stage 3: `execute`)
+- **Unit Tests**: `103 passed; 0 failed` (`src/lib.rs`), plus
+  `16 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+  `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`,
+  `tests/write_boundary_audit.rs`) via `just test`
 
 ## Environment Summary
 
@@ -26,7 +27,7 @@
   sanitization
 - [x] Phase 3: Stage 1 (`analyze`) — discovery, BLAKE3 hashing, `lofty` probing,
   and Takeout CSV parsing
-- [ ] Phase 4: Stage 2 (`plan`) — inference, deduplication, collisions,
+- [x] Phase 4: Stage 2 (`plan`) — inference, deduplication, collisions,
   overrides, and offline playlist matching
 - [ ] Phase 5: Stage 3 (`execute`) — pre-flight checks, atomic verified copies,
   and `.m3u8` generation
