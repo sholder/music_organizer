@@ -36,6 +36,10 @@ project tooling (`just`, `cargo`).
 
 All code **must** follow test driven development, with a red/green pattern.
 
+All non-trivial code changes **must** be reviewed by the `code-reviewer`
+subagent before reporting ready for a Git Commit Checkpoint—including any
+follow-up enhancements or refactors added after an earlier review pass.
+
 Keep inline code spans (`` `...` ``) concise (under 60 characters) so that
 `mdformat --wrap=80` can wrap prose around them without exceeding 80 columns.
 Never put long commands, full SQL table constraints, or verbose signatures
@@ -65,15 +69,18 @@ rely on production configuration, the local filesystem, or remote resources.
 When feasible, operate on in-memory abstractions or isolated temporary test
 directories.
 
-Always use semantically meaningful domain objects where possible, and
-dates/times are key places for this (e.g., use typed date/time structs rather
-than raw strings or integers in models and internal representations):
+Always use semantically meaningful domain objects where possible—dates, times,
+and **durations** are key places for this (e.g., use typed timestamp and
+duration structs wrapping `chrono::DateTime` or `std::time::Duration` rather
+than raw strings or `*_ms` / `*_secs` integers in models and internal
+representations):
 
-- Only convert to primitives (`i64`, `String`, etc.) at external API boundaries,
-  and only if absolutely needed (if the database or library supports native date
-  types and you don't need to convert, then don't).
-- When reading from an external source, convert to a domain object at the point
-  where the value is read.
+- Only convert to primitives (`i64`, `u64`, `String`, etc.) at external
+  serialization or API boundaries, and only if needed (if a library already
+  returns a native type like `std::time::Duration`, wrap or keep it rather than
+  downgrading to a raw integer).
+- When reading from an external source, parse and convert to a domain object at
+  the point where the value is read.
 - Avoid loosely-typed maps across internal interfaces. Use proper domain objects
   with explicit types and validation that return clear errors when invariants
   are violated, rather than silently falling back to default primitives.
