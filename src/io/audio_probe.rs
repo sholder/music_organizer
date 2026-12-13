@@ -9,6 +9,7 @@ use lofty::tag::{Accessor, ItemKey, ItemValue, Tag};
 use thiserror::Error;
 
 use crate::domain::audio::{AudioFormat, AudioProperties, AudioTags, DiscNumber, TrackNumber};
+use crate::domain::time::TrackDuration;
 
 /// Structured error returned by read-only audio probing.
 #[derive(Debug, Error)]
@@ -87,14 +88,14 @@ pub fn probe_audio_file(
         .or_else(|| props.overall_bitrate().filter(|&v| v > 0));
     let sample_rate_hz = props.sample_rate().filter(|&v| v > 0);
     let bit_depth = props.bit_depth().filter(|&v| v > 0);
-    let duration = props.duration();
-    let duration_ms = if duration.is_zero() {
+    let raw_duration = props.duration();
+    let duration = if raw_duration.is_zero() {
         None
     } else {
-        u64::try_from(duration.as_millis()).ok()
+        TrackDuration::from_std(raw_duration).ok()
     };
 
-    if duration_ms.is_none() && bitrate_kbps.is_none() && sample_rate_hz.is_none() {
+    if duration.is_none() && bitrate_kbps.is_none() && sample_rate_hz.is_none() {
         return Err(AudioProbeError::Probe(
             "audio file contains no readable audio stream properties".to_string(),
         ));
@@ -105,7 +106,7 @@ pub fn probe_audio_file(
         bitrate_kbps,
         sample_rate_hz,
         bit_depth,
-        duration_ms,
+        duration,
     };
 
     let tags = tagged_file
@@ -267,7 +268,7 @@ mod tests {
         assert_eq!(probed.properties.format, AudioFormat::Mp3);
         assert_eq!(probed.properties.bitrate_kbps, Some(128));
         assert_eq!(probed.properties.sample_rate_hz, Some(44_100));
-        assert!(probed.properties.duration_ms.is_some());
+        assert!(probed.properties.duration.is_some());
 
         assert_eq!(probed.tags.album_artist.as_deref(), Some("Pink Floyd"));
         assert_eq!(probed.tags.artist.as_deref(), Some("Pink Floyd"));
@@ -289,7 +290,10 @@ mod tests {
         assert_eq!(probed.properties.format, AudioFormat::Wav);
         assert_eq!(probed.properties.sample_rate_hz, Some(44_100));
         assert_eq!(probed.properties.bit_depth, Some(16));
-        assert_eq!(probed.properties.duration_ms, Some(1000));
+        assert_eq!(
+            probed.properties.duration,
+            Some(TrackDuration::from_millis(1000))
+        );
         assert_eq!(probed.tags, AudioTags::default());
     }
 

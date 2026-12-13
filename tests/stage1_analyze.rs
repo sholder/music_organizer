@@ -11,6 +11,7 @@ use music_organizer::domain::analysis::{AnalysisCatalog, AnalysisErrorKind};
 use music_organizer::domain::audio::{AudioFormat, TrackNumber};
 use music_organizer::domain::ids::ContentHash;
 use music_organizer::domain::source::SourceRole;
+use music_organizer::domain::time::TrackDuration;
 use music_organizer::io::hasher;
 
 fn bin() -> Command {
@@ -300,12 +301,10 @@ Mystery Track,Unknown Tapes,Anonymous,,1m59.536s
 
     // Companion metadata (including parsed Duration from music uploads metadata.csv)
     assert_eq!(catalog1.takeout_metadata.len(), 3);
-    assert!(
-        catalog1
-            .takeout_metadata
-            .iter()
-            .any(|m| m.title.as_deref() == Some("Mystery Track") && m.duration_ms == Some(119_536))
-    );
+    assert!(catalog1.takeout_metadata.iter().any(|m| {
+        m.title.as_deref() == Some("Mystery Track")
+            && m.duration == Some(TrackDuration::from_millis(119_536))
+    }));
 
     // Ignored boilerplate (archive_browser.html + assets/logo.png)
     assert_eq!(catalog1.ignored_summary.total_files, 2);

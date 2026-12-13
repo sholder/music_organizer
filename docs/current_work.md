@@ -3,7 +3,7 @@
 ## Project Status
 
 - **Active Phase**: Ready for Phase 4 (Stage 2: `plan` & Overrides)
-- **Unit Tests**: `84 passed; 0 failed` (`src/lib.rs`), plus
+- **Unit Tests**: `86 passed; 0 failed` (`src/lib.rs`), plus
   `13 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/write_boundary_audit.rs`) via `just test`
 

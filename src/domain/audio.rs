@@ -5,6 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::DomainError;
+use super::time::TrackDuration;
 
 /// Non-zero track number within a disc/album.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -187,7 +188,8 @@ pub struct AudioProperties {
     pub bitrate_kbps: Option<u32>,
     pub sample_rate_hz: Option<u32>,
     pub bit_depth: Option<u8>,
-    pub duration_ms: Option<u64>,
+    #[serde(rename = "duration_ms")]
+    pub duration: Option<TrackDuration>,
 }
 
 /// Core metadata fields checked when identifying missing tags.

@@ -6,7 +6,7 @@ use super::DomainError;
 use super::audio::{AudioProperties, AudioTags, CoreTagField, DiscNumber, TrackNumber};
 use super::ids::{CollisionId, ContentHash, RelativePath, SourceRootId, VideoId};
 use super::source::{SourceRole, SourceRoot};
-use super::time::Timestamp;
+use super::time::{Timestamp, TrackDuration};
 
 pub const PLAN_SCHEMA_VERSION: u32 = 1;
 
@@ -142,7 +142,12 @@ pub struct MatchedPlaylistEntry {
     pub target_rel_path: RelativePath,
     pub display_artist: Option<String>,
     pub display_title: Option<String>,
-    pub duration_secs: Option<u64>,
+    #[serde(
+        default,
+        rename = "duration_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub duration: Option<TrackDuration>,
     pub match_kind: PlaylistMatchKind,
 }
 

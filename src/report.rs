@@ -330,7 +330,7 @@ mod tests {
     use crate::domain::ids::{ContentHash, RelativePath, SourceRootId, VideoId};
     use crate::domain::playlist::{PlaylistEntry, PlaylistRecord, TakeoutMetadataEntry};
     use crate::domain::source::{AudioFileRecord, SourceRole, SourceRoot};
-    use crate::domain::time::Timestamp;
+    use crate::domain::time::{Timestamp, TrackDuration};
 
     #[test]
     fn render_analysis_report_includes_all_required_summary_sections() {
@@ -363,7 +363,7 @@ mod tests {
                 bitrate_kbps: Some(320),
                 sample_rate_hz: Some(44_100),
                 bit_depth: None,
-                duration_ms: Some(120_000),
+                duration: Some(TrackDuration::from_millis(120_000)),
             },
             tags: AudioTags {
                 artist: Some("Pink Floyd".to_string()),
@@ -386,7 +386,7 @@ mod tests {
                 bitrate_kbps: Some(320),
                 sample_rate_hz: Some(44_100),
                 bit_depth: None,
-                duration_ms: Some(120_000),
+                duration: Some(TrackDuration::from_millis(120_000)),
             },
             tags: AudioTags::default(),
             parent_folder_name: Some("Wish You Were Here".to_string()),
@@ -402,7 +402,7 @@ mod tests {
                 bitrate_kbps: Some(900),
                 sample_rate_hz: Some(44_100),
                 bit_depth: Some(16),
-                duration_ms: Some(180_000),
+                duration: Some(TrackDuration::from_millis(180_000)),
             },
             tags: AudioTags {
                 artist: Some("Band".to_string()),
@@ -436,7 +436,7 @@ mod tests {
             title: Some("Shine On".to_string()),
             album: Some("Wish You Were Here".to_string()),
             artists: vec!["Pink Floyd".to_string()],
-            duration_ms: None,
+            duration: None,
         });
 
         catalog.ignored_summary.total_files = 1;

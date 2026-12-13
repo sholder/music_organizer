@@ -141,7 +141,7 @@ src/
 ├── domain/
 │   ├── mod.rs
 │   ├── ids.rs           # ContentHash, VideoId, SourceRootId, RelativePath
-│   ├── time.rs          # Typed UTC Timestamp (RFC 3339 boundary serde)
+│   ├── time.rs          # Typed UTC Timestamp & TrackDuration (std::time::Duration)
 │   ├── audio.rs         # AudioFormat, QualityTier, AudioTags, AudioProperties
 │   ├── source.rs        # SourceRole, FileKind, AudioFileRecord, AlbumArtRecord
 │   ├── playlist.rs      # PlaylistRecord, PlaylistEntry, TakeoutMetadataEntry
@@ -183,6 +183,10 @@ audits `src/` on every `cargo test` run to verify the write boundary holds.
 - `Timestamp(chrono::DateTime<chrono::Utc>)`: Typed UTC instant parsed from RFC
   3339 / ISO 8601 strings at ingress (`Playlist Video Creation Timestamp`,
   artifact generation times).
+- `TrackDuration(std::time::Duration)`: Non-negative millisecond-normalized
+  track duration parsed at ingress (`lofty` `FileProperties::duration` and
+  Takeout `Duration` strings), serializing as integer `duration_ms` at JSON
+  boundaries.
 - `RelativePath(String)`: Validated relative path normalized to forward slashes
   (`/`), rejecting leading slashes, NUL bytes, and `..` traversal components.
 - `TrackNumber(NonZeroU16)` and `DiscNumber(NonZeroU16)`: Prevent zero/negative
@@ -192,7 +196,7 @@ audits `src/` on every `cargo test` run to verify the write boundary holds.
   others) and canonical lowercase extension mapping.
 - `AudioProperties`: `format`, `bitrate_kbps: Option<u32>`,
   `sample_rate_hz: Option<u32>`, `bit_depth: Option<u8>`,
-  `duration_ms: Option<u64>`.
+  `duration: Option<TrackDuration>` (serialized as `duration_ms`).
 - `AudioTags`: `album_artist: Option<String>`, `artist: Option<String>`,
   `album: Option<String>`, `title: Option<String>`,
   `track_number: Option<TrackNumber>`, `disc_number: Option<DiscNumber>`,
@@ -217,7 +221,7 @@ Readers reject any mismatched version with a clear error message.
   `entries: Vec<PlaylistEntry>`)
 - `takeout_metadata: Vec<TakeoutMetadataEntry>` (`source_csv_rel`,
   `video_id: Option<VideoId>`, `title`, `album`, `artists: Vec<String>`,
-  `duration_ms: Option<u64>`)
+  `duration: Option<TrackDuration>`)
 - `ignored_summary: IgnoredSummary` (counts by extension/category and total
   bytes)
 - `errors: Vec<AnalysisError>` (corrupt/unreadable audio files, malformed CSV

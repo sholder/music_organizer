@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::domain::ids::{RelativePath, SourceRootId, VideoId};
 use crate::domain::playlist::{PlaylistEntry, PlaylistRecord, TakeoutMetadataEntry};
-use crate::domain::time::Timestamp;
+use crate::domain::time::{Timestamp, TrackDuration};
 
 /// Structured error returned when reading or parsing Takeout CSV files.
 #[derive(Debug, Error)]
@@ -284,11 +284,11 @@ pub fn parse_companion_metadata_csv_str(
             .map(str::to_string)
             .collect();
 
-        let duration_ms = match duration_idx.and_then(|i| rec.get(i)).map(str::trim) {
-            Some(raw) if !raw.is_empty() => match parse_takeout_duration_ms(raw) {
-                Some(ms) => Some(ms),
-                None => {
-                    row_errors.push(format!("line {line_num}: invalid duration '{raw}'"));
+        let duration = match duration_idx.and_then(|i| rec.get(i)).map(str::trim) {
+            Some(raw) if !raw.is_empty() => match TrackDuration::parse_takeout(raw) {
+                Ok(dur) => Some(dur),
+                Err(err) => {
+                    row_errors.push(format!("line {line_num}: {err}"));
                     None
                 }
             },
@@ -299,7 +299,7 @@ pub fn parse_companion_metadata_csv_str(
             && title.is_none()
             && album.is_none()
             && artists.is_empty()
-            && duration_ms.is_none()
+            && duration.is_none()
         {
             continue;
         }
@@ -310,7 +310,7 @@ pub fn parse_companion_metadata_csv_str(
             title,
             album,
             artists,
-            duration_ms,
+            duration,
         });
     }
 
@@ -327,80 +327,6 @@ pub fn parse_companion_metadata_csv_file(
 ) -> Result<ParsedMetadataCsv, CsvParseError> {
     let content = fs::read_to_string(path)?;
     parse_companion_metadata_csv_str(source_csv_rel, &content)
-}
-
-/// Parses a Google Takeout duration string (such as `"16s"`, `"6.037s"`,
-/// `"1m59.536s"`, or `"1h2m3.4s"`) into milliseconds.
-pub fn parse_takeout_duration_ms(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut total_ms: u128 = 0;
-    let mut parsed_any = false;
-
-    while i < len {
-        let whole_start = i;
-        while i < len && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        let whole_str = &s[whole_start..i];
-
-        let mut frac_str = "";
-        if i < len && bytes[i] == b'.' {
-            i += 1;
-            let frac_start = i;
-            while i < len && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            frac_str = &s[frac_start..i];
-        }
-
-        if whole_str.is_empty() && frac_str.is_empty() {
-            return None;
-        }
-
-        let unit_start = i;
-        while i < len && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        let unit = &s[unit_start..i];
-        let unit_ms: u128 = match unit {
-            "h" => 3_600_000,
-            "m" => 60_000,
-            "s" => 1_000,
-            "ms" => 1,
-            _ => return None,
-        };
-
-        let whole: u128 = if whole_str.is_empty() {
-            0
-        } else {
-            whole_str.parse().ok()?
-        };
-        let whole_ms = whole.checked_mul(unit_ms)?;
-
-        let frac_ms: u128 = if frac_str.is_empty() {
-            0
-        } else {
-            let trimmed_frac = &frac_str[..frac_str.len().min(9)];
-            let scale = 10u128.pow(trimmed_frac.len() as u32);
-            let frac_val: u128 = trimmed_frac.parse().ok()?;
-            frac_val.checked_mul(unit_ms)?.checked_add(scale / 2)? / scale
-        };
-
-        total_ms = total_ms.checked_add(whole_ms)?.checked_add(frac_ms)?;
-        parsed_any = true;
-    }
-
-    if !parsed_any {
-        return None;
-    }
-    u64::try_from(total_ms).ok()
 }
 
 fn strip_utf8_bom(s: &str) -> &str {
@@ -702,35 +628,6 @@ goodVid,bad-ts
     }
 
     #[test]
-    fn parse_takeout_duration_ms_handles_google_takeout_formats() {
-        let cases = [
-            ("16s", Some(16_000)),
-            ("6.037s", Some(6_037)),
-            ("12.399s", Some(12_399)),
-            ("1m59.536s", Some(119_536)),
-            ("2m", Some(120_000)),
-            ("2m0s", Some(120_000)),
-            ("1h2m3.45s", Some(3_723_450)),
-            ("500ms", Some(500)),
-            ("1.5s", Some(1_500)),
-            ("", None),
-            ("   ", None),
-            ("invalid", None),
-            ("-5s", None),
-            ("10x", None),
-        ];
-
-        let mut failures = Vec::new();
-        for (input, expected) in cases {
-            let actual = parse_takeout_duration_ms(input);
-            if actual != expected {
-                failures.push(format!("{input:?}: got {actual:?}, expected {expected:?}"));
-            }
-        }
-        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
-    }
-
-    #[test]
     fn parse_companion_metadata_csv_extracts_uploads_duration_and_quoted_titles() {
         let csv = "\
 Song Title,Album Title,Artist Name 1,Artist Name 2,Duration
@@ -746,13 +643,19 @@ Bad Duration Song,Album,Artist,,not-a-duration
 
         assert_eq!(parsed.entries.len(), 3);
         assert_eq!(parsed.entries[0].title.as_deref(), Some("\"45\""));
-        assert_eq!(parsed.entries[0].duration_ms, Some(202_500));
-        assert_eq!(parsed.entries[1].duration_ms, Some(6_037));
+        assert_eq!(
+            parsed.entries[0].duration,
+            Some(TrackDuration::from_millis(202_500))
+        );
+        assert_eq!(
+            parsed.entries[1].duration,
+            Some(TrackDuration::from_millis(6_037))
+        );
         assert_eq!(
             parsed.entries[1].artists,
             vec!["Coheed & Cambria", "Coheed And Cambria"]
         );
-        assert_eq!(parsed.entries[2].duration_ms, None);
+        assert_eq!(parsed.entries[2].duration, None);
         assert_eq!(parsed.row_errors.len(), 1);
     }
 }

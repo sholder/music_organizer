@@ -108,6 +108,7 @@ mod tests {
     use crate::domain::ids::{ContentHash, VideoId};
     use crate::domain::playlist::PlaylistEntry;
     use crate::domain::source::SourceRole;
+    use crate::domain::time::TrackDuration;
 
     #[test]
     fn analysis_catalog_round_trips_json() {
@@ -128,7 +129,7 @@ mod tests {
                 bitrate_kbps: Some(950),
                 sample_rate_hz: Some(44100),
                 bit_depth: Some(16),
-                duration_ms: Some(180_000),
+                duration: Some(TrackDuration::from_millis(180_000)),
             },
             tags: AudioTags {
                 artist: Some("Artist".to_string()),

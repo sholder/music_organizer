@@ -77,6 +77,9 @@ pub enum DomainError {
     #[error("invalid timestamp '{value}': {reason}")]
     InvalidTimestamp { value: String, reason: String },
 
+    #[error("invalid duration '{value}': {reason}")]
+    InvalidDuration { value: String, reason: String },
+
     #[error("invalid track number: must be >= 1")]
     InvalidTrackNumber,
 

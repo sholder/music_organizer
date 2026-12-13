@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::ids::{RelativePath, SourceRootId, VideoId};
-use super::time::Timestamp;
+use super::time::{Timestamp, TrackDuration};
 
 /// Single track entry parsed from a YouTube Music Takeout playlist CSV.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +28,10 @@ pub struct TakeoutMetadataEntry {
     pub title: Option<String>,
     pub album: Option<String>,
     pub artists: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
+    #[serde(
+        default,
+        rename = "duration_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub duration: Option<TrackDuration>,
 }
