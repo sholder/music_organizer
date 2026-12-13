@@ -41,16 +41,20 @@ flowchart LR
 
 - **Pure Core, Thin I/O Shell**: Domain models, path sanitization, metadata
   inference, deduplication, collision ranking, and playlist matching live in
-  pure library modules with zero direct filesystem dependencies. Filesystem
-  walking, hashing, tag probing, CSV parsing, and atomic writes are isolated in
-  adapter modules (`src/io/`).
+  pure library modules with zero direct filesystem dependencies. Read-only
+  filesystem adapters (`src/io/`) and artifact output
+  (`src/io/artifact_writer.rs`) are cleanly separated from music-library writes
+  (`src/stages/execute/writer.rs`).
 - **Strong Domain Types**: External primitives (timestamps, hex hashes, relative
   paths, YouTube video IDs, track/disc numbers) are validated and parsed into
   typed domain objects at ingestion boundaries. Internal interfaces never pass
   untyped `HashMap<String, String>` bags.
-- **Read-Only Guarantee for Stages 1 & 2**: Only Stage 3 opens destination files
-  for writing. Source roots (`Takeout` folders and the existing `<Album>/`
-  library) are never opened with write permissions in any stage.
+- **Auditable Write Boundary (Compiler + Test Enforced)**: All music-library
+  writes (audio files, album art, `.m3u8` playlists) live in a single
+  module-private `LibraryWriter` inside `src/stages/execute/writer.rs` that
+  Stages 1 and 2 cannot import or invoke. An automated source-audit test
+  verifies that no other production code performs filesystem mutations or calls
+  `lofty` tag-writing APIs.
 - **Deterministic Outputs**: All file walks, duplicate groups, collision tie
   breakers, and JSON collections are stably sorted so identical inputs produce
   byte-for-byte reproducible plans.
@@ -151,17 +155,23 @@ src/
 ├── report.rs            # Markdown renderers for Stage 1/2/3 reports
 ├── io/
 │   ├── mod.rs
-│   ├── scanner.rs       # Deterministic WalkDir discovery & file classifier
-│   ├── hasher.rs        # Streaming BLAKE3 content hasher (64 KiB buffer)
-│   ├── audio_probe.rs   # Read-only lofty tag & audio property extractor
-│   ├── csv_parser.rs    # Resilient Takeout playlist & metadata CSV parser
-│   └── fs_ops.rs        # Free-space check, atomic copy+verify, atomic write
+│   ├── scanner.rs         # Read-only WalkDir discovery & file classifier
+│   ├── hasher.rs          # Read-only streaming BLAKE3 hasher (64 KiB buffer)
+│   ├── audio_probe.rs     # Read-only lofty tag & audio property extractor
+│   ├── csv_parser.rs      # Read-only Takeout playlist & metadata CSV parser
+│   ├── disk_space.rs      # Read-only volume free-space query (fs4)
+│   └── artifact_writer.rs # Restricted JSON/TOML/Markdown/JSONL artifact writer
 └── stages/
     ├── mod.rs
-    ├── analyze.rs       # Stage 1 orchestration
-    ├── plan.rs          # Stage 2 pure planning orchestration
-    └── execute.rs       # Stage 3 pre-flight & continue-on-error executor
+    ├── analyze.rs         # Stage 1 orchestration (read-only on music roots)
+    ├── plan.rs            # Stage 2 pure planning orchestration
+    └── execute/
+        ├── mod.rs         # Stage 3 pre-flight & continue-on-error executor
+        └── writer.rs      # Module-private LibraryWriter (sole music writer)
 ```
+
+An automated integration test (`tests/write_boundary_audit.rs`) statically
+audits `src/` on every `cargo test` run to verify the write boundary holds.
 
 ## 5. Domain Model & Data Schemas
 
@@ -486,6 +496,40 @@ For each unique audio file:
      playlists written, and failed items.
    - Return exit code `1` if any operation failed, otherwise `0`.
 
+### 6.7 Auditable Write Boundary & Read-Only Enforcement
+
+To make it trivial to inspect and verify that **only** `execute` ever writes
+audio, album art, or playlist files—and that audio tags are never modified—the
+codebase enforces three complementary layers:
+
+1. **Module-Private `LibraryWriter` (`src/stages/execute/writer.rs`)**:
+   - All music-library mutations (`create_dir_all`, atomic temp-file copy with
+     disk re-read BLAKE3 verification, atomic `.m3u8` writes) are encapsulated
+     in a `LibraryWriter` struct private to `src/stages/execute/`.
+   - Because Rust's visibility rules prevent `stages::analyze`, `stages::plan`,
+     or `src/io/` from naming or constructing `LibraryWriter`, inspecting every
+     line of code that can write to the music library requires auditing only
+     this single file.
+   - As runtime defense-in-depth, `LibraryWriter::new` refuses any `target_root`
+     that equals or is nested inside a configured read-only source root.
+1. **Extension-Restricted `ArtifactWriter` (`src/io/artifact_writer.rs`)**:
+   - Stage 1, 2, and 3 non-music outputs (`analysis.json`, `plan.json`,
+     `overrides.toml`, `*_report.md`, `execution_log.jsonl`) go through a small,
+     dedicated `ArtifactWriter` exposing only typed text/JSON/TOML write
+     methods.
+   - `ArtifactWriter` rejects audio/image/playlist extensions and refuses paths
+     nested inside any scanned source root.
+1. **Automated Source-Audit Test (`tests/write_boundary_audit.rs`)**:
+   - Runs as part of `cargo test` (`just test`) and scans all non-test
+     production Rust code under `src/` (excluding `#[cfg(test)]` sections).
+   - Fails the test suite if any filesystem-mutating API (`File::create`,
+     `File::create_new`, `fs::write`, `fs::copy`, `fs::rename`, `fs::remove_*`,
+     `fs::create_dir*`, `OpenOptions` with `.write`/`.create`/`.append`) appears
+     outside `src/stages/execute/writer.rs` and `src/io/artifact_writer.rs`.
+   - Fails the test suite if any `lofty` tag-mutation API (`save_to`,
+     `save_to_path`, `write_to`, `remove_from_path`) appears anywhere in
+     production `src/`.
+
 ## 7. Performance & Memory Characteristics
 
 - **Streaming I/O**: Both BLAKE3 hashing and file copying operate on fixed 64
@@ -538,6 +582,10 @@ real Takeout exports, production config, or external drives):
   edge cases, Unicode NFC, case folding), `inference` (filename/folder parsing),
   `matching` (Video ID join, strict/relaxed/ambiguous playlist resolution),
   deduplication, collision ranking, and `overrides.toml` round-tripping.
+- **Write-Boundary Source Audit (`tests/write_boundary_audit.rs`)**: Statically
+  verifies on every `cargo test` run that filesystem-mutating calls exist only
+  in `src/stages/execute/writer.rs` and `src/io/artifact_writer.rs`, and that
+  `lofty` tag-writing APIs appear nowhere in production `src/`.
 - **Hermetic Integration Tests**: Use `tempfile::TempDir` with programmatically
   generated valid MP3/FLAC/M4A/WAV fixtures (tagged via `lofty` inside test
   helpers), synthetic Takeout CSVs, and simulated existing `<Album>/` folders to
@@ -554,18 +602,19 @@ real Takeout exports, production config, or external drives):
 ### Phased Build Plan
 
 - **Phase 2 — Foundation, Domain Models & Sanitization**: Add approved crates,
-  implement `src/domain/`, `src/sanitize.rs`, and `src/cli.rs` skeleton with
-  full unit test coverage.
+  implement `src/domain/`, `src/sanitize.rs`, `src/cli.rs` skeleton, and
+  `tests/write_boundary_audit.rs` with full unit test coverage.
 - **Phase 3 — Stage 1 (`analyze`)**: Implement `src/io/` (`scanner`, `hasher`,
-  `audio_probe`, `csv_parser`), `src/stages/analyze.rs`, `analysis.json`
-  persistence, and `analysis_report.md`.
+  `audio_probe`, `csv_parser`, `artifact_writer`), `src/stages/analyze.rs`,
+  `analysis.json` persistence, and `analysis_report.md`.
 - **Phase 4 — Stage 2 (`plan`) & Overrides**: Implement `src/inference.rs`,
   `src/matching.rs`, `src/stages/plan.rs`, `overrides.toml` (+ starter
   generation), `plan.json`, and `plan_report.md`.
-- **Phase 5 — Stage 3 (`execute`)**: Implement `src/io/fs_ops.rs` (pre-flight,
-  atomic copy + disk re-read hash verification, `.m3u8` writer),
-  `src/stages/execute.rs`, real-time `[SUCCESS]` / `[FAILURE]` stdout output,
-  and `execution_log.jsonl` / `execution_report.md`.
+- **Phase 5 — Stage 3 (`execute`)**: Implement `src/io/disk_space.rs`,
+  module-private `src/stages/execute/writer.rs` (`LibraryWriter`: atomic copy +
+  disk re-read hash verification, `.m3u8` writer), `src/stages/execute/mod.rs`
+  (pre-flight + continue-on-error), real-time `[SUCCESS]` / `[FAILURE]` stdout
+  output, and `execution_log.jsonl` / `execution_report.md`.
 - **Phase 6 — End-to-End Verification & Documentation Sync**: Comprehensive
   multi-stage integration suite, edge-case hardening, and final updates to
   [docs/running.md](running.md) and [docs/current_work.md](current_work.md).
