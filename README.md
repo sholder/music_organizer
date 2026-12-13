@@ -9,6 +9,8 @@ organize audio files and playlist data exported from YouTube Music.
 `just` orchestrating common development, formatting, linting, testing, and
 Docker Sandbox workflows.
 
+- [Product Requirements (PRD)](docs/PRD.md): Scope, three-stage workflow, and
+  functional requirements.
 - [Design Document](docs/design_doc.md): Architecture, domain models, and module
   responsibilities.
 - [Current Work](docs/current_work.md): Project status, active phase, and unit

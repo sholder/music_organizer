@@ -2,7 +2,7 @@
 
 ## Project Status
 
-- **Active Phase**: PRD & Initial Technical Design
+- **Active Phase**: Technical Design (`docs/design_doc.md`)
 - **Unit Tests**: `0 passed; 0 failed` (`cargo test`)
 
 ## Environment Summary
@@ -18,4 +18,5 @@
 
 - [x] Phase 0: Barebones project bootstrap (Git, Cargo crate, `Justfile`, `prek`
   hooks, markdown formatting/linting, baseline docs, and `.sbx` Docker Sandbox)
-- [ ] Phase 1: Draft PRD and technical design in `docs/design_doc.md`
+- [x] Phase 1a: Define project scope and draft [PRD](PRD.md)
+- [ ] Phase 1b: Draft technical design in [Design Document](design_doc.md)
