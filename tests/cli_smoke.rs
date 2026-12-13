@@ -46,11 +46,28 @@ fn missing_required_clap_argument_exits_with_code_2() {
 }
 
 #[test]
-fn valid_unimplemented_subcommand_exits_with_code_1() {
+fn analyze_with_nonexistent_source_exits_with_code_2() {
     let output = bin()
-        .args(["analyze", "--takeout", "Takeout"])
+        .args(["analyze", "--takeout", "definitely_nonexistent_takeout_dir"])
         .output()
         .expect("run analyze");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not exist"));
+}
+
+#[test]
+fn valid_unimplemented_subcommand_exits_with_code_1() {
+    let output = bin()
+        .args([
+            "plan",
+            "--analysis",
+            "analysis.json",
+            "--target-root",
+            "Unified",
+        ])
+        .output()
+        .expect("run plan");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("not yet implemented"));

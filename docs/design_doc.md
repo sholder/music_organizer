@@ -311,17 +311,18 @@ completed copy.
      - Playlist CSVs: header contains `Video ID` and
        `Playlist Video Creation Timestamp` (either on row 1, or after an
        optional Takeout playlist-metadata prelude separated by a blank line).
-   - All other files (`.html`, `.json`, `.txt`, `.DS_Store`, etc.): counted in
-     `ignored_summary` and excluded from copying.
+   - All other files (`.html`, `.json`, `.txt`, `.DS_Store`, macOS AppleDouble
+     `._*` sidecars, etc.): counted in `ignored_summary` and excluded from
+     copying.
 1. **Streaming Hashing (`blake3`)**: Read files in 64 KiB chunks to compute the
    256-bit `ContentHash` with constant memory regardless of file size.
 1. **Audio Probing (`lofty`)**: Open read-only via `lofty::probe::Probe`,
    extract `primary_tag()` (falling back to `first_tag()`), read standard tag
    items (`ItemKey::AlbumArtist`, `TrackArtist`, `AlbumTitle`, `TrackTitle`,
    `TrackNumber`, `DiscNumber`, `DiscTotal`, `FlagCompilation`), and read
-   `FileProperties` (`overall_bitrate`, `sample_rate`, `bit_depth`, `duration`).
-   Errors are captured as `AnalysisError` entries so one corrupt file never
-   aborts analysis.
+   `FileProperties` (`audio_bitrate` falling back to `overall_bitrate`,
+   `sample_rate`, `bit_depth`, `duration`). Errors are captured as
+   `AnalysisError` entries so one corrupt file never aborts analysis.
 
 ### 6.2 Stage 2: Metadata Resolution & Context-Based Inference
 

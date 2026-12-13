@@ -194,6 +194,13 @@ impl SourceRootId {
         Ok(Self(trimmed.to_string()))
     }
 
+    /// Constructs a [`SourceRootId`] from a statically validated non-empty,
+    /// control-character-free identifier string.
+    pub(crate) fn from_validated(id: String) -> Self {
+        debug_assert!(!id.trim().is_empty() && !id.chars().any(char::is_control));
+        Self(id)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

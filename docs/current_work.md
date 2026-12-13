@@ -2,10 +2,10 @@
 
 ## Project Status
 
-- **Active Phase**: Ready for Phase 3 (Stage 1: `analyze`)
-- **Unit Tests**: `46 passed; 0 failed` (`src/lib.rs`), plus
-  `10 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
-  `tests/write_boundary_audit.rs`) via `just test`
+- **Active Phase**: Ready for Phase 4 (Stage 2: `plan` & Overrides)
+- **Unit Tests**: `80 passed; 0 failed` (`src/lib.rs`), plus
+  `13 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+  `tests/stage1_analyze.rs`, `tests/write_boundary_audit.rs`) via `just test`
 
 ## Environment Summary
 
@@ -24,7 +24,7 @@
 - [x] Phase 1b: Draft technical design in [Design Document](design_doc.md)
 - [x] Phase 2: Foundation, domain models, CLI skeleton, and cross-platform path
   sanitization
-- [ ] Phase 3: Stage 1 (`analyze`) — discovery, BLAKE3 hashing, `lofty` probing,
+- [x] Phase 3: Stage 1 (`analyze`) — discovery, BLAKE3 hashing, `lofty` probing,
   and Takeout CSV parsing
 - [ ] Phase 4: Stage 2 (`plan`) — inference, deduplication, collisions,
   overrides, and offline playlist matching
