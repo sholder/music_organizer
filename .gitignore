@@ -1,0 +1,25 @@
+# Base
+.obsidian
+.DS_Store
+.local
+.antigravitycli/
+
+# Build artifacts
+target/
+
+# Removed debug symbols
+*.pdb
+
+# Local environment variables
+.env
+.env.*
+
+# Backup files
+*.bak
+*.swp
+*~
+
+# IDE configurations
+.idea/
+.vscode/
+*.iml

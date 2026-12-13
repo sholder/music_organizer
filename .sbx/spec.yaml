@@ -1,0 +1,49 @@
+schemaVersion: "2"
+kind: mixin
+name: music-organizer-toolchain
+version: 1.0.0
+displayName: Music Organizer Dev Toolchain
+description: Project build, lint, and test tools for music_organizer.
+environment:
+  variables:
+    CARGO_TARGET_DIR: /home/agent/.cache/cargo-target
+    PATH: /home/agent/.cargo/bin:/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+setup:
+  install:
+    - command: |
+        set -eu
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          [ -f "$f" ] && sed -i 's|http://deb.debian.org|https://deb.debian.org|g; s|http://security.debian.org|https://security.debian.org|g' "$f"
+        done
+        apt-get update
+        apt-get install -y --no-install-recommends ca-certificates curl git just build-essential
+        rm -rf /var/lib/apt/lists/*
+      user: "0"
+      description: Install system packages required by Justfile recipes
+    - command: |
+        set -eu
+        mkdir -p /home/agent/.cache/cargo-target
+        cat <<'EOF' >> /etc/sandbox-persistent.sh
+        export CARGO_TARGET_DIR="/home/agent/.cache/cargo-target"
+        case ":${PATH}:" in
+            *:"/home/agent/.cargo/bin":*) ;;
+            *) export PATH="/home/agent/.cargo/bin:${PATH}" ;;
+        esac
+        case ":${PATH}:" in
+            *:"/home/agent/.local/bin":*) ;;
+            *) export PATH="/home/agent/.local/bin:${PATH}" ;;
+        esac
+        EOF
+        export PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:${PATH}"
+        if [ ! -x /home/agent/.cargo/bin/cargo ]; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --component clippy --component rustfmt
+        else
+          rustup update stable && rustup component add clippy rustfmt
+        fi
+        uv tool install uv
+        hash -r
+        uv tool install prek
+        uv tool install --with mdformat-gfm --with mdformat-frontmatter mdformat
+      user: "1000"
+      description: Install user-space toolchains and linters

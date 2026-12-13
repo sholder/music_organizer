@@ -1,0 +1,82 @@
+# Agent Rules
+
+## Overview & Getting Started
+
+`music_organizer` provides one or more Rust CLI tools used to examine and
+organize audio files and playlist data exported from YouTube Music.
+
+**Always** start by examining the `docs/` folder. `design_doc.md` provides the
+main technical overview, `current_work.md` tracks the current project state and
+active initiative (often detailed in `docs/roadmap_plan.md`), `running.md`
+covers build, test, and execution workflows, and other documents in `docs/`
+drill into specialized areas.
+
+Do **not** read or scan files in `docs/archive/` unless you are specifically
+investigating historical design decisions—or ask the user first before spending
+time and context window there.
+
+Don't read random source files until you understand the overall design.
+
+If something isn't clear, ask. If you learn something that would have made your
+task easier had it been included in the relevant design doc, suggest edits to
+include that information.
+
+## Development Rules
+
+Do not issue any git commands that modify the repository (e.g., commit, add,
+merge, checkout, rebase), I will handle them. The only exception is `git rm`
+when explicitly removing files as part of a task or cleanup.
+
+Always verify `git status` when the user confirms completing a Git Commit
+Checkpoint to ensure all untracked files were staged (`git add -A`) and the
+working tree is clean before initiating the next phase.
+
+Never modify or export `PATH` in shell commands; run commands directly using
+project tooling (`just`, `cargo`).
+
+All code **must** follow test driven development, with a red/green pattern.
+
+Keep inline code spans (`` `...` ``) concise (under 60 characters) so that
+`mdformat --wrap=80` can wrap prose around them without exceeding 80 columns.
+Never put long commands, full SQL table constraints, or verbose signatures
+inside inline backticks; summarize them or use fenced code blocks. Always run
+`just fmt` and verify `just lint` passes before completing tasks touching docs.
+
+**Never** delete unit tests right after creating them, they are an important
+artifact of the development lifecycle and help us keep the codebase functional.
+It is only acceptable to delete unit tests as part of a cleanup refactoring when
+they are no longer needed. This includes individual test cases.
+
+**Never** directly modify `Cargo.toml` or `Cargo.lock` dependencies. If you need
+to add or remove a dependency, tell me the `cargo` command you want me to run.
+
+Always keep `docs/current_work.md` updated to reflect the current project
+status, active phases, and test counts at each development milestone or phase
+boundary.
+
+Always use relative paths, never absolute paths, in all documentation, markdown
+links, and repository files (e.g., use `../src/main.rs` or `docs/design_doc.md`,
+never machine-specific paths like `/Users/...` or `file:///Users/...`).
+
+## Coding & Testing Conventions
+
+Whenever possible, design internal APIs and unit tests to be hermetic and not
+rely on production configuration, the local filesystem, or remote resources.
+When feasible, operate on in-memory abstractions or isolated temporary test
+directories.
+
+Always use semantically meaningful domain objects where possible, and
+dates/times are key places for this (e.g., use typed date/time structs rather
+than raw strings or integers in models and internal representations):
+
+- Only convert to primitives (`i64`, `String`, etc.) at external API boundaries,
+  and only if absolutely needed (if the database or library supports native date
+  types and you don't need to convert, then don't).
+- When reading from an external source, convert to a domain object at the point
+  where the value is read.
+- Avoid loosely-typed maps across internal interfaces. Use proper domain objects
+  with explicit types and validation that return clear errors when invariants
+  are violated, rather than silently falling back to default primitives.
+
+CLI batch processing tools **must** output real-time progress status to stdout
+for each processed file (`[SUCCESS] <filename>` or `[FAILURE] <filename>`).
