@@ -2,7 +2,8 @@
 
 ## Project Status
 
-- **Active Phase**: Ready for Phase 5 (Stage 3: `execute`)
+- **Active Phase**: Stage 2 Usability FRs (`FR-01`–`FR-03`), then Phase 5 (Stage
+  3: `execute`)
 - **Unit Tests**: `103 passed; 0 failed` (`src/lib.rs`), plus
   `16 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`,
@@ -32,3 +33,28 @@
 - [ ] Phase 5: Stage 3 (`execute`) — pre-flight checks, atomic verified copies,
   and `.m3u8` generation
 - [ ] Phase 6: End-to-end integration hardening and documentation sync
+
+## Active Feature Requests (Stage 2 Usability)
+
+- [ ] **FR-01: Opt-in `--use-takeout-csv` metadata fallback in `plan`** — Add a
+  `--use-takeout-csv` flag to `music_organizer plan` that fills *missing*
+  embedded tags (`artist`, `album`, `title`) from exact `TakeoutCsv` companion
+  matches (`music uploads metadata.csv` / `music library songs.csv`). Precedence
+  remains `overrides.toml` > embedded audio tags > `TakeoutCsv` fallback,
+  without overwriting existing embedded tags or modifying source audio bytes.
+  Report the count of CSV-assisted placements in `plan_report.md` and feed the
+  resolved metadata into offline playlist matching.
+- [ ] **FR-02: Separate `_Unsorted/` files from placed missing-track-number
+  files** — Split the missing-tag section in `plan_report.md` and starter
+  `overrides.toml` (`--init-overrides`) so high-priority tracks routed to
+  `_Unsorted/` (missing Artist or Album) are surfaced separately from tracks
+  already placed in `<Artist>/<Album>/` that are only missing `track_number` or
+  `title`.
+- [ ] **FR-03: Trim streaming-only unresolved playlist Video IDs from reports
+  and starter overrides** — Keep full per-playlist coverage counts and the
+  actionable `Ambiguous Playlist Matches` table in `plan_report.md`, but
+  summarize streaming-only `Unresolved` Video IDs as counts rather than listing
+  thousands of unmappable YouTube IDs (preserving full ID lists in `plan.json`).
+  In starter `overrides.toml` (`--init-overrides`), emit commented
+  `[[playlist_overrides]]` blocks only for actionable `Ambiguous` playlist
+  matches.
