@@ -400,46 +400,16 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
     if plan.missing_tag_records.is_empty() {
         let _ = writeln!(out, "None.\n");
     } else {
-        let _ = writeln!(
-            out,
-            "| Source Path | Missing Fields | Inferred Suggestions | Planned Target | Placement |"
-        );
-        let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
-        for rec in &plan.missing_tag_records {
-            let missing_str = rec
-                .missing_fields
-                .iter()
-                .map(|f| match f {
-                    CoreTagField::Artist => "artist",
-                    CoreTagField::Album => "album",
-                    CoreTagField::Title => "title",
-                    CoreTagField::TrackNumber => "track_number",
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let suggestion_str = format_inferred_suggestions(&rec.inferred_suggestions);
-            let placement = if rec.routed_to_unsorted {
-                "unsorted"
-            } else if rec.override_applied && rec.csv_assisted {
-                "overridden + csv"
-            } else if rec.override_applied {
-                "overridden"
-            } else if rec.csv_assisted {
-                "placed (csv)"
-            } else {
-                "placed"
-            };
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} |",
-                format_md_code_cell(&rec.source_path.display().to_string()),
-                missing_str,
-                escape_md_cell(&suggestion_str),
-                format_md_code_cell(rec.planned_target_rel.as_str()),
-                placement
-            );
-        }
-        let _ = writeln!(out);
+        let (unsorted_records, placed_records): (Vec<_>, Vec<_>) = plan
+            .missing_tag_records
+            .iter()
+            .partition(|rec| rec.routed_to_unsorted);
+
+        let _ = writeln!(out, "### Routed to Unsorted (Missing Artist or Album)\n");
+        render_missing_tag_table(&mut out, &unsorted_records);
+
+        let _ = writeln!(out, "### Placed Tracks with Incomplete Embedded Tags\n");
+        render_missing_tag_table(&mut out, &placed_records);
     }
 
     // 4. Playlist Match Summary
@@ -570,6 +540,54 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
     );
 
     out
+}
+
+fn render_missing_tag_table(out: &mut String, records: &[&crate::domain::plan::MissingTagRecord]) {
+    if records.is_empty() {
+        let _ = writeln!(out, "None.\n");
+        return;
+    }
+
+    let _ = writeln!(
+        out,
+        "| Source Path | Missing Fields | Inferred Suggestions | Planned Target | Placement |"
+    );
+    let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
+    for rec in records {
+        let missing_str = rec
+            .missing_fields
+            .iter()
+            .map(|f| match f {
+                CoreTagField::Artist => "artist",
+                CoreTagField::Album => "album",
+                CoreTagField::Title => "title",
+                CoreTagField::TrackNumber => "track_number",
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suggestion_str = format_inferred_suggestions(&rec.inferred_suggestions);
+        let placement = if rec.routed_to_unsorted {
+            "unsorted"
+        } else if rec.override_applied && rec.csv_assisted {
+            "overridden + csv"
+        } else if rec.override_applied {
+            "overridden"
+        } else if rec.csv_assisted {
+            "placed (csv)"
+        } else {
+            "placed"
+        };
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} |",
+            format_md_code_cell(&rec.source_path.display().to_string()),
+            missing_str,
+            escape_md_cell(&suggestion_str),
+            format_md_code_cell(rec.planned_target_rel.as_str()),
+            placement
+        );
+    }
+    let _ = writeln!(out);
 }
 
 fn format_collision_candidate(cand: &crate::domain::plan::CollisionCandidate) -> String {
@@ -1090,5 +1108,90 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "missing {missing:?} in:\n{md}");
+    }
+
+    #[test]
+    fn render_plan_report_separates_unsorted_and_placed_missing_tag_tracks() {
+        use crate::domain::plan::MissingTagRecord;
+
+        let ts = Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap();
+        let h_unsorted = ContentHash::from_blake3(blake3::hash(b"unsorted-track"));
+        let h_placed = ContentHash::from_blake3(blake3::hash(b"placed-no-tracknum"));
+
+        let unsorted_rec = MissingTagRecord {
+            source_path: PathBuf::from("/src/no_artist.mp3"),
+            content_hash: h_unsorted,
+            missing_fields: vec![CoreTagField::Artist, CoreTagField::Album],
+            existing_tags: AudioTags::default(),
+            inferred_suggestions: InferredSuggestions::default(),
+            planned_target_rel: RelativePath::new("_Unsorted/no_artist.mp3").unwrap(),
+            routed_to_unsorted: true,
+            override_applied: false,
+            csv_assisted: false,
+        };
+        let placed_rec = MissingTagRecord {
+            source_path: PathBuf::from("/src/03 Dr Steinman.mp3"),
+            content_hash: h_placed,
+            missing_fields: vec![CoreTagField::TrackNumber],
+            existing_tags: AudioTags {
+                artist: Some("Garry Schyman".into()),
+                album: Some("Bioshock Score".into()),
+                title: Some("Dr Steinman".into()),
+                ..AudioTags::default()
+            },
+            inferred_suggestions: InferredSuggestions::default(),
+            planned_target_rel: RelativePath::new("Garry Schyman/Bioshock Score/Dr Steinman.mp3")
+                .unwrap(),
+            routed_to_unsorted: false,
+            override_applied: false,
+            csv_assisted: false,
+        };
+
+        // 1. Both buckets populated: Unsorted subsection appears before Placed subsection
+        let mut plan_both = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_both.missing_tag_records = vec![placed_rec.clone(), unsorted_rec.clone()];
+        let md_both = render_plan_report(&plan_both);
+
+        let unsorted_hdr = "### Routed to Unsorted (Missing Artist or Album)";
+        let placed_hdr = "### Placed Tracks with Incomplete Embedded Tags";
+        let unsorted_pos = md_both
+            .find(unsorted_hdr)
+            .expect("unsorted subsection heading");
+        let placed_pos = md_both.find(placed_hdr).expect("placed subsection heading");
+        assert!(unsorted_pos < placed_pos);
+
+        let unsorted_section = &md_both[unsorted_pos..placed_pos];
+        let playlists_pos = md_both.find("## Playlists").expect("playlists heading");
+        let placed_section = &md_both[placed_pos..playlists_pos];
+        assert!(unsorted_section.contains("/src/no_artist.mp3"));
+        assert!(!unsorted_section.contains("/src/03 Dr Steinman.mp3"));
+        assert!(placed_section.contains("/src/03 Dr Steinman.mp3"));
+        assert!(!placed_section.contains("/src/no_artist.mp3"));
+
+        // 2. Only placed incomplete tracks (0 unsorted): Unsorted subsection renders None.
+        let mut plan_only_placed = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_only_placed.missing_tag_records = vec![placed_rec];
+        let md_only_placed = render_plan_report(&plan_only_placed);
+        let u_pos = md_only_placed.find(unsorted_hdr).expect("unsorted heading");
+        let p_pos = md_only_placed.find(placed_hdr).expect("placed heading");
+        let pl_pos = md_only_placed
+            .find("## Playlists")
+            .expect("playlists heading");
+        assert!(md_only_placed[u_pos..p_pos].contains("None."));
+        assert!(md_only_placed[p_pos..pl_pos].contains("/src/03 Dr Steinman.mp3"));
+
+        // 3. Only unsorted tracks (0 placed): Placed subsection renders None.
+        let mut plan_only_unsorted = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_only_unsorted.missing_tag_records = vec![unsorted_rec];
+        let md_only_unsorted = render_plan_report(&plan_only_unsorted);
+        let u_pos2 = md_only_unsorted
+            .find(unsorted_hdr)
+            .expect("unsorted heading");
+        let p_pos2 = md_only_unsorted.find(placed_hdr).expect("placed heading");
+        assert!(md_only_unsorted[u_pos2..p_pos2].contains("/src/no_artist.mp3"));
+        let playlists_pos = md_only_unsorted
+            .find("## Playlists")
+            .expect("playlists heading");
+        assert!(md_only_unsorted[p_pos2..playlists_pos].contains("None."));
     }
 }

@@ -618,6 +618,15 @@ fn stage2_plan_use_takeout_csv_flag_places_tagless_uploads_and_matches_playlists
     let report_on = std::fs::read_to_string(&plan_on_md).unwrap();
     assert!(report_on.contains("`1` placed via Takeout CSV"));
     assert!(report_on.contains("| placed (csv) |"));
+    let u_pos = report_on
+        .find("### Routed to Unsorted (Missing Artist or Album)")
+        .expect("unsorted subsection");
+    let p_pos = report_on
+        .find("### Placed Tracks with Incomplete Embedded Tags")
+        .expect("placed subsection");
+    let pl_pos = report_on.find("## Playlists").expect("playlists heading");
+    assert!(report_on[u_pos..p_pos].contains("None."));
+    assert!(report_on[p_pos..pl_pos].contains("A Lot Of Nothing_ IX.mp3"));
 
     // Source tree remained completely untouched and target root was never created
     assert_eq!(snapshot_tree(&takeout), before);

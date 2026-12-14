@@ -4,7 +4,7 @@
 
 - **Active Phase**: Stage 2 Usability FRs (`FR-01`–`FR-03`), then Phase 5 (Stage
   3: `execute`)
-- **Unit Tests**: `105 passed; 0 failed` (`src/lib.rs`), plus
+- **Unit Tests**: `107 passed; 0 failed` (`src/lib.rs`), plus
   `17 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`,
   `tests/write_boundary_audit.rs`) via `just test`
@@ -44,7 +44,7 @@
   without overwriting existing embedded tags or modifying source audio bytes.
   Report the count of CSV-assisted placements in `plan_report.md` and feed the
   resolved metadata into offline playlist matching.
-- [ ] **FR-02: Separate `_Unsorted/` files from placed missing-track-number
+- [x] **FR-02: Separate `_Unsorted/` files from placed missing-track-number
   files** — Split the missing-tag section in `plan_report.md` and starter
   `overrides.toml` (`--init-overrides`) so high-priority tracks routed to
   `_Unsorted/` (missing Artist or Album) are surfaced separately from tracks

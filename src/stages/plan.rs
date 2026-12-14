@@ -842,91 +842,53 @@ pub fn render_starter_overrides(plan: &MigrationPlan) -> String {
     );
     let _ = writeln!(out, "schema_version = 1\n");
 
-    // 1. Metadata overrides for missing-tag tracks
+    // 1. Metadata overrides for missing-tag tracks (high-priority unsorted first, then placed)
+    let (unsorted_records, placed_records): (Vec<_>, Vec<_>) = plan
+        .missing_tag_records
+        .iter()
+        .partition(|rec| rec.routed_to_unsorted);
+
     let _ = writeln!(
         out,
         "# ---------------------------------------------------------------------------"
     );
     let _ = writeln!(
         out,
-        "# Metadata Overrides (guides placement without modifying audio file bytes)"
+        "# Metadata Overrides — Unsorted Tracks (Missing Artist or Album)"
+    );
+    let _ = writeln!(
+        out,
+        "# (guides placement without modifying audio file bytes)"
     );
     let _ = writeln!(
         out,
         "# ---------------------------------------------------------------------------\n"
     );
-    if plan.missing_tag_records.is_empty() {
-        let _ = writeln!(out, "# No missing-tag audio files detected.\n");
+    if unsorted_records.is_empty() {
+        let _ = writeln!(out, "# No tracks routed to unsorted.\n");
     } else {
-        for rec in &plan.missing_tag_records {
-            let _ = writeln!(
-                out,
-                "# Source: {}",
-                sanitize_toml_comment(&rec.source_path.display().to_string())
-            );
-            let _ = writeln!(
-                out,
-                "# Planned target: {}",
-                sanitize_toml_comment(rec.planned_target_rel.as_str())
-            );
-            let _ = writeln!(out, "# [[metadata_overrides]]");
-            let _ = writeln!(out, "# content_hash = \"{}\"", rec.content_hash);
+        for rec in unsorted_records {
+            render_metadata_override_entry(&mut out, rec);
+        }
+    }
 
-            if let Some(ref artist) = rec.inferred_suggestions.artist {
-                let _ = writeln!(
-                    out,
-                    "# artist = {} # inferred ({:?})",
-                    toml_quote(&artist.value),
-                    artist.source
-                );
-            } else if let Some(ref existing) = rec.existing_tags.artist {
-                let _ = writeln!(out, "# artist = {}", toml_quote(existing));
-            } else {
-                let _ = writeln!(out, "# artist = \"\"");
-            }
-
-            if let Some(ref album) = rec.inferred_suggestions.album {
-                let _ = writeln!(
-                    out,
-                    "# album = {} # inferred ({:?})",
-                    toml_quote(&album.value),
-                    album.source
-                );
-            } else if let Some(ref existing) = rec.existing_tags.album {
-                let _ = writeln!(out, "# album = {}", toml_quote(existing));
-            } else {
-                let _ = writeln!(out, "# album = \"\"");
-            }
-
-            if let Some(ref title) = rec.inferred_suggestions.title {
-                let _ = writeln!(
-                    out,
-                    "# title = {} # inferred ({:?})",
-                    toml_quote(&title.value),
-                    title.source
-                );
-            } else if let Some(ref existing) = rec.existing_tags.title {
-                let _ = writeln!(out, "# title = {}", toml_quote(existing));
-            }
-
-            if let Some(ref track) = rec.inferred_suggestions.track_number {
-                let _ = writeln!(
-                    out,
-                    "# track_number = {} # inferred ({:?})",
-                    track.value, track.source
-                );
-            } else if let Some(existing) = rec.existing_tags.track_number {
-                let _ = writeln!(out, "# track_number = {existing}");
-            }
-
-            if let Some(ref disc) = rec.inferred_suggestions.disc_number {
-                let _ = writeln!(
-                    out,
-                    "# disc_number = {} # inferred ({:?})",
-                    disc.value, disc.source
-                );
-            }
-            let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "# ---------------------------------------------------------------------------"
+    );
+    let _ = writeln!(
+        out,
+        "# Metadata Overrides — Placed Tracks (Optional Track Number / Title Refinements)"
+    );
+    let _ = writeln!(
+        out,
+        "# ---------------------------------------------------------------------------\n"
+    );
+    if placed_records.is_empty() {
+        let _ = writeln!(out, "# No placed tracks with incomplete embedded tags.\n");
+    } else {
+        for rec in placed_records {
+            render_metadata_override_entry(&mut out, rec);
         }
     }
 
@@ -1526,6 +1488,77 @@ fn allocate_unique_file_path(
         }
         suffix += 1;
     }
+}
+
+fn render_metadata_override_entry(out: &mut String, rec: &MissingTagRecord) {
+    let _ = writeln!(
+        out,
+        "# Source: {}",
+        sanitize_toml_comment(&rec.source_path.display().to_string())
+    );
+    let _ = writeln!(
+        out,
+        "# Planned target: {}",
+        sanitize_toml_comment(rec.planned_target_rel.as_str())
+    );
+    let _ = writeln!(out, "# [[metadata_overrides]]");
+    let _ = writeln!(out, "# content_hash = \"{}\"", rec.content_hash);
+
+    if let Some(ref artist) = rec.inferred_suggestions.artist {
+        let _ = writeln!(
+            out,
+            "# artist = {} # inferred ({:?})",
+            toml_quote(&artist.value),
+            artist.source
+        );
+    } else if let Some(ref existing) = rec.existing_tags.artist {
+        let _ = writeln!(out, "# artist = {}", toml_quote(existing));
+    } else {
+        let _ = writeln!(out, "# artist = \"\"");
+    }
+
+    if let Some(ref album) = rec.inferred_suggestions.album {
+        let _ = writeln!(
+            out,
+            "# album = {} # inferred ({:?})",
+            toml_quote(&album.value),
+            album.source
+        );
+    } else if let Some(ref existing) = rec.existing_tags.album {
+        let _ = writeln!(out, "# album = {}", toml_quote(existing));
+    } else {
+        let _ = writeln!(out, "# album = \"\"");
+    }
+
+    if let Some(ref title) = rec.inferred_suggestions.title {
+        let _ = writeln!(
+            out,
+            "# title = {} # inferred ({:?})",
+            toml_quote(&title.value),
+            title.source
+        );
+    } else if let Some(ref existing) = rec.existing_tags.title {
+        let _ = writeln!(out, "# title = {}", toml_quote(existing));
+    }
+
+    if let Some(ref track) = rec.inferred_suggestions.track_number {
+        let _ = writeln!(
+            out,
+            "# track_number = {} # inferred ({:?})",
+            track.value, track.source
+        );
+    } else if let Some(existing) = rec.existing_tags.track_number {
+        let _ = writeln!(out, "# track_number = {existing}");
+    }
+
+    if let Some(ref disc) = rec.inferred_suggestions.disc_number {
+        let _ = writeln!(
+            out,
+            "# disc_number = {} # inferred ({:?})",
+            disc.value, disc.source
+        );
+    }
+    let _ = writeln!(out);
 }
 
 fn non_empty(raw: Option<&str>) -> Option<&str> {
@@ -2638,6 +2671,93 @@ mod tests {
         assert_eq!(
             plan_on.playlists[0].unmatched_entries[0].video_id.as_str(),
             "vidOverride"
+        );
+    }
+
+    #[test]
+    fn render_starter_overrides_separates_unsorted_and_placed_missing_tag_sections() {
+        let ts = Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap();
+        let h_unsorted = hash_of("starter-unsorted");
+        let h_placed = hash_of("starter-placed");
+
+        let unsorted_rec = MissingTagRecord {
+            source_path: PathBuf::from("/src/unsorted.mp3"),
+            content_hash: h_unsorted,
+            missing_fields: vec![CoreTagField::Artist, CoreTagField::Album],
+            existing_tags: AudioTags::default(),
+            inferred_suggestions: InferredSuggestions::default(),
+            planned_target_rel: RelativePath::new("_Unsorted/unsorted.mp3").unwrap(),
+            routed_to_unsorted: true,
+            override_applied: false,
+            csv_assisted: false,
+        };
+        let placed_rec = MissingTagRecord {
+            source_path: PathBuf::from("/src/placed_no_track.mp3"),
+            content_hash: h_placed,
+            missing_fields: vec![CoreTagField::TrackNumber],
+            existing_tags: AudioTags {
+                artist: Some("Band".into()),
+                album: Some("Album".into()),
+                title: Some("Song".into()),
+                ..AudioTags::default()
+            },
+            inferred_suggestions: InferredSuggestions::default(),
+            planned_target_rel: RelativePath::new("Band/Album/Song.mp3").unwrap(),
+            routed_to_unsorted: false,
+            override_applied: false,
+            csv_assisted: true,
+        };
+
+        let mut plan_both = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_both.missing_tag_records = vec![placed_rec.clone(), unsorted_rec.clone()];
+
+        let starter = render_starter_overrides(&plan_both);
+        assert!(
+            OverridesConfig::from_toml_str(&starter).is_ok(),
+            "starter TOML must remain valid:\n{starter}"
+        );
+
+        let unsorted_hdr = "# Metadata Overrides — Unsorted Tracks (Missing Artist or Album)";
+        let placed_hdr =
+            "# Metadata Overrides — Placed Tracks (Optional Track Number / Title Refinements)";
+        let col_hdr = "# Collision Overrides";
+        let u_pos = starter.find(unsorted_hdr).expect("unsorted header");
+        let p_pos = starter.find(placed_hdr).expect("placed header");
+        let c_pos = starter.find(col_hdr).expect("collision header");
+        assert!(u_pos < p_pos && p_pos < c_pos);
+
+        let unsorted_block = &starter[u_pos..p_pos];
+        let placed_block = &starter[p_pos..c_pos];
+        assert!(unsorted_block.contains(&h_unsorted.to_string()));
+        assert!(!unsorted_block.contains(&h_placed.to_string()));
+        assert!(placed_block.contains(&h_placed.to_string()));
+        assert!(!placed_block.contains(&h_unsorted.to_string()));
+
+        // Only placed records (0 unsorted): Unsorted section reports none, Placed section has entry
+        let mut plan_only_placed = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_only_placed.missing_tag_records = vec![placed_rec];
+        let starter_placed = render_starter_overrides(&plan_only_placed);
+        assert!(OverridesConfig::from_toml_str(&starter_placed).is_ok());
+        let u_pos2 = starter_placed.find(unsorted_hdr).expect("unsorted header");
+        let p_pos2 = starter_placed.find(placed_hdr).expect("placed header");
+        let c_pos2 = starter_placed.find(col_hdr).expect("collision header");
+        assert!(starter_placed[u_pos2..p_pos2].contains("# No tracks routed to unsorted."));
+        assert!(starter_placed[p_pos2..c_pos2].contains(&h_placed.to_string()));
+
+        // Only unsorted records (0 placed): Placed section reports none, Unsorted section has entry
+        let mut plan_only_unsorted = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_only_unsorted.missing_tag_records = vec![unsorted_rec];
+        let starter_unsorted = render_starter_overrides(&plan_only_unsorted);
+        assert!(OverridesConfig::from_toml_str(&starter_unsorted).is_ok());
+        let u_pos3 = starter_unsorted
+            .find(unsorted_hdr)
+            .expect("unsorted header");
+        let p_pos3 = starter_unsorted.find(placed_hdr).expect("placed header");
+        let c_pos3 = starter_unsorted.find(col_hdr).expect("collision header");
+        assert!(starter_unsorted[u_pos3..p_pos3].contains(&h_unsorted.to_string()));
+        assert!(
+            starter_unsorted[p_pos3..c_pos3]
+                .contains("# No placed tracks with incomplete embedded tags.")
         );
     }
 }
