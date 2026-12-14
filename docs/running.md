@@ -37,6 +37,56 @@ just run -- --help
 just clean
 ```
 
+## CLI Usage (Three-Stage Migration)
+
+Keep generated artifacts (`analysis.json`, `plan.json`, `overrides.toml`,
+`*_report.md`, `execution_log.jsonl`) in a working directory outside all source
+roots and `--target-root`:
+
+```bash
+# Stage 1: Read-only discovery & BLAKE3 catalog
+just run -- analyze \
+  --takeout /path/to/Takeout \
+  --existing-library /path/to/existing-music \
+  --output ./work/analysis.json \
+  --report ./work/analysis_report.md
+
+# Stage 2 (pass 1): Build migration plan & starter overrides.toml
+just run -- plan \
+  --analysis ./work/analysis.json \
+  --target-root /path/to/UnifiedLibrary \
+  --use-takeout-csv \
+  --init-overrides ./work/overrides.toml \
+  --output ./work/plan.json \
+  --report ./work/plan_report.md
+
+# Stage 2 (pass 2, optional): Re-plan after editing overrides.toml
+just run -- plan \
+  --analysis ./work/analysis.json \
+  --target-root /path/to/UnifiedLibrary \
+  --use-takeout-csv \
+  --overrides ./work/overrides.toml \
+  --output ./work/plan.json \
+  --report ./work/plan_report.md
+
+# Stage 3 (dry run): Verify sources, target space, and conflicts (zero writes)
+just run -- execute \
+  --plan ./work/plan.json \
+  --dry-run \
+  --log ./work/execution_log.jsonl \
+  --report ./work/execution_report.md
+
+# Stage 3 (execute): Perform verified atomic copies and generate .m3u8 playlists
+just run -- execute \
+  --plan ./work/plan.json \
+  --log ./work/execution_log.jsonl \
+  --report ./work/execution_report.md
+```
+
+For incremental waves against an already-populated unified library, pass
+`--target-library /path/to/UnifiedLibrary` to Stage 1 (`analyze`) so existing
+verified tracks are skipped and existing directory casing is preserved.
+
 ## Docker Sandbox (`sbx`)
 
 An isolated Linux microVM environment for running Antigravity is configured via

@@ -2,12 +2,12 @@
 
 ## Project Status
 
-- **Active Phase**: Ready for Phase 6 (End-to-end integration hardening and
-  documentation sync)
-- **Unit Tests**: `125 passed; 0 failed` (`src/lib.rs`), plus
-  `19 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+- **Active Phase**: All planned phases complete (Phases 0–6 & Stage 2 Usability
+  FRs `FR-01`–`FR-03`)
+- **Unit Tests**: `127 passed; 0 failed` (`src/lib.rs`), plus
+  `22 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`, `tests/stage3_execute.rs`,
-  `tests/write_boundary_audit.rs`) via `just test`
+  `tests/e2e_hardening.rs`, `tests/write_boundary_audit.rs`) via `just test`
 
 ## Environment Summary
 
@@ -32,7 +32,9 @@
   overrides, and offline playlist matching
 - [x] Phase 5: Stage 3 (`execute`) — pre-flight checks, atomic verified copies,
   and `.m3u8` generation
-- [ ] Phase 6: End-to-end integration hardening and documentation sync
+- [x] Phase 6: End-to-end integration hardening and documentation sync (live
+  Stage 1/3 progress, phase timing instrumentation, multi-wave E2E hardening
+  suite, and full doc sync)
 
 ## Active Feature Requests (Stage 2 Usability)
 

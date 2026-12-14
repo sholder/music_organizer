@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::domain::analysis::{AnalysisCatalog, AnalysisErrorKind};
 use crate::domain::audio::{AudioFormat, CoreTagField, QualityTier};
 use crate::domain::execution::{
-    ExecutionEvent, ExecutionItemKind, ExecutionOutcome, ExecutionSummary,
+    ExecutionEvent, ExecutionItemKind, ExecutionOutcome, ExecutionSummary, ExecutionTimings,
 };
 use crate::domain::ids::{ContentHash, SourceRootId, VideoId};
 use crate::domain::plan::{
@@ -555,6 +556,7 @@ pub fn render_execution_report(
     target_root: &Path,
     summary: &ExecutionSummary,
     events: &[ExecutionEvent],
+    timings: &ExecutionTimings,
 ) -> String {
     let mut out = String::new();
 
@@ -601,7 +603,12 @@ pub fn render_execution_report(
         "- **Playlists Written**: `{}`",
         summary.playlists_written_count
     );
-    let _ = writeln!(out, "- **Failed Operations**: `{}`\n", summary.failed_count);
+    let _ = writeln!(out, "- **Failed Operations**: `{}`", summary.failed_count);
+    let _ = writeln!(
+        out,
+        "- **Total Elapsed**: {}\n",
+        format_duration(timings.total)
+    );
 
     // 1. Failed Operations
     let _ = writeln!(out, "## Failed Operations\n");
@@ -674,6 +681,31 @@ pub fn render_execution_report(
         summary.playlists_written_count
     );
     let _ = writeln!(out, "- **Failures**: {}\n", summary.failed_count);
+
+    // 4. Phase Timings
+    let _ = writeln!(out, "## Stage Timings\n");
+    let _ = writeln!(out, "| Phase | Duration |");
+    let _ = writeln!(out, "| --- | ---: |");
+    let _ = writeln!(
+        out,
+        "| Pre-Flight Verification | {} |",
+        format_duration(timings.preflight)
+    );
+    let _ = writeln!(
+        out,
+        "| File Copies & Verification | {} |",
+        format_duration(timings.copy_files)
+    );
+    let _ = writeln!(
+        out,
+        "| Playlist Generation | {} |",
+        format_duration(timings.write_playlists)
+    );
+    let _ = writeln!(
+        out,
+        "| **Total** | **{}** |\n",
+        format_duration(timings.total)
+    );
 
     out
 }
@@ -860,6 +892,36 @@ fn format_md_code_cell(raw: &str) -> String {
     } else {
         format!("{fence}{escaped}{fence}")
     }
+}
+
+/// Formats a [`Duration`] into a concise human-readable string (`ms`, `s`, `m s`, or `h m s`).
+///
+/// Rounds using integer arithmetic before unit-threshold checks so boundary values
+/// roll over cleanly (e.g., `59_995 ms` -> `1m 00.0s`, `3_599_950 ms` -> `1h 00m 00s`).
+pub fn format_duration(duration: Duration) -> String {
+    let total_ms = duration.as_millis();
+    if total_ms < 1_000 {
+        return format!("{total_ms} ms");
+    }
+
+    let nanos = duration.as_nanos();
+    let centis = nanos.saturating_add(5_000_000) / 10_000_000;
+    if centis < 6_000 {
+        return format!("{}.{:02} s", centis / 100, centis % 100);
+    }
+
+    let tenths = nanos.saturating_add(50_000_000) / 100_000_000;
+    if tenths < 36_000 {
+        let mins = tenths / 600;
+        let rem_tenths = tenths % 600;
+        return format!("{mins}m {:02}.{}s", rem_tenths / 10, rem_tenths % 10);
+    }
+
+    let secs = nanos.saturating_add(500_000_000) / 1_000_000_000;
+    let hours = secs / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem_secs = secs % 60;
+    format!("{hours}h {mins:02}m {rem_secs:02}s")
 }
 
 /// Formats a byte count into a human-readable IEC unit string.
@@ -1500,7 +1562,20 @@ mod tests {
             summary.record_event(ev);
         }
 
-        let md = render_execution_report(ts, ts, Path::new("/dst/unified"), &summary, &events);
+        let timings = ExecutionTimings {
+            preflight: Duration::from_millis(450),
+            copy_files: Duration::from_millis(3_250),
+            write_playlists: Duration::from_millis(12),
+            total: Duration::from_millis(3_712),
+        };
+        let md = render_execution_report(
+            ts,
+            ts,
+            Path::new("/dst/unified"),
+            &summary,
+            &events,
+            &timings,
+        );
         let expected = [
             "# Stage 3 Execution Report",
             "- **Files Copied & Verified**: `1` (`1` audio, `0` album art)",
@@ -1508,6 +1583,7 @@ mod tests {
             "- **Skipped (Already Verified)**: `1`",
             "- **Playlists Written**: `1`",
             "- **Failed Operations**: `1`",
+            "- **Total Elapsed**: 3.71 s",
             "## Failed Operations",
             "``Band/Album/02 - Bad`Track.mp3``",
             "`/src/a\\|b.mp3`",
@@ -1515,6 +1591,11 @@ mod tests {
             "## Playlists",
             "`Playlists/Mix.m3u8`",
             "## Integrity & Resume Summary",
+            "## Stage Timings",
+            "| Pre-Flight Verification | 450 ms |",
+            "| File Copies & Verification | 3.25 s |",
+            "| Playlist Generation | 12 ms |",
+            "| **Total** | **3.71 s** |",
         ];
         let mut missing = Vec::new();
         for snippet in expected {
@@ -1523,5 +1604,34 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "missing {missing:?} in:\n{md}");
+    }
+
+    #[test]
+    fn format_duration_formats_milliseconds_seconds_minutes_and_hours() {
+        let cases = [
+            (Duration::from_millis(0), "0 ms"),
+            (Duration::from_millis(42), "42 ms"),
+            (Duration::from_millis(999), "999 ms"),
+            (Duration::from_millis(1_000), "1.00 s"),
+            (Duration::from_millis(12_345), "12.35 s"),
+            (Duration::from_millis(59_994), "59.99 s"),
+            (Duration::from_millis(59_995), "1m 00.0s"),
+            (Duration::from_millis(59_999), "1m 00.0s"),
+            (Duration::from_millis(65_200), "1m 05.2s"),
+            (Duration::from_millis(119_949), "1m 59.9s"),
+            (Duration::from_millis(119_950), "2m 00.0s"),
+            (Duration::from_millis(3_599_949), "59m 59.9s"),
+            (Duration::from_millis(3_599_950), "1h 00m 00s"),
+            (Duration::from_secs(3_723), "1h 02m 03s"),
+            (Duration::from_millis(3_723_600), "1h 02m 04s"),
+        ];
+        let mut failures = Vec::new();
+        for (input, expected) in cases {
+            let actual = format_duration(input);
+            if actual != expected {
+                failures.push(format!("{input:?}: got {actual:?}, expected {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
 }

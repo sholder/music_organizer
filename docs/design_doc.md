@@ -481,8 +481,10 @@ For each unique audio file:
      `remaining_bytes + (space_margin_mb * 1024 * 1024)`.
    - Verify every remaining planned source file still exists, matches
      `source_size_bytes`, and matches `source_hash` (preventing stale/drifted
-     sources from being copied).
-   - If `--dry-run` is set, emit summary and exit `0` here without writing.
+     sources from being copied), emitting periodic stdout progress updates so
+     large libraries never appear silent.
+   - If `--dry-run` is set, emit summary (including elapsed time) and exit `0`
+     here without writing.
 1. **Execution Phase (Continue-on-Error)**:
    - For each remaining `CopyOperation`:
      1. Ensure parent directory exists (`create_dir_all`).
@@ -506,7 +508,9 @@ For each unique audio file:
      `[FAILURE]`.
 1. **Finalization**:
    - Write `execution_report.md` summarizing copied, skipped-already-present,
-     playlists written, and failed items.
+     playlists written, failed items, and wall-clock stage timings
+     (`Pre-Flight`, `File Copies & Verification`, `Playlist Generation`, and
+     `Total`).
    - Return exit code `1` if any operation failed, otherwise `0`.
 
 ### 6.7 Auditable Write Boundary & Read-Only Enforcement
@@ -573,7 +577,6 @@ once approved before implementation begins:
 | `unicode-normalization` | Unicode NFC normalization for paths & matching        |
 | `fs4`                   | Cross-platform free disk space pre-flight checks      |
 | `thiserror`             | Structured domain & I/O error enums                   |
-| `anyhow`                | Top-level CLI error context                           |
 | `tempfile` (dev)        | Isolated temporary directories for hermetic tests     |
 
 Exact commands to run when starting Phase 2:
@@ -581,7 +584,7 @@ Exact commands to run when starting Phase 2:
 ```bash
 cargo add clap --features derive
 cargo add serde --features derive
-cargo add serde_json toml blake3 lofty csv walkdir unicode-normalization fs4 thiserror anyhow
+cargo add serde_json toml blake3 lofty csv walkdir unicode-normalization fs4 thiserror
 cargo add chrono --features serde
 cargo add --dev tempfile
 ```

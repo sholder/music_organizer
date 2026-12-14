@@ -5,13 +5,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
 use crate::cli::{EXIT_RUNTIME_ERROR, EXIT_USAGE_OR_INPUT_ERROR, ExecuteArgs};
 use crate::domain::DomainError;
 use crate::domain::execution::{
-    ExecutionEvent, ExecutionItemKind, ExecutionOutcome, ExecutionSummary,
+    ExecutionEvent, ExecutionItemKind, ExecutionOutcome, ExecutionSummary, ExecutionTimings,
 };
 use crate::domain::ids::{ContentHash, RelativePath};
 use crate::domain::plan::{
@@ -28,6 +29,9 @@ use crate::report;
 use crate::sanitize::CaseFoldedPath;
 
 use self::writer::{LibraryWriteError, LibraryWriter};
+
+const PREFLIGHT_PROGRESS_INTERVAL: usize = 25;
+const PROGRESS_TIME_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Single issue identified during Stage 3 read-only pre-flight checks.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -191,6 +195,7 @@ pub struct ExecutionResult {
     pub events: Vec<ExecutionEvent>,
     pub preflight_required_bytes: u64,
     pub preflight_available_bytes: u64,
+    pub timings: ExecutionTimings,
 }
 
 /// Renders a UTF-8 (no BOM) `.m3u8` playlist with `#EXTM3U`, `#EXTINF`, and
@@ -238,6 +243,19 @@ pub fn run_preflight(
     space_margin_mb: u64,
     disk_space: &dyn DiskSpaceProvider,
 ) -> Result<PreFlightSummary, ExecuteError> {
+    let mut sink = io::sink();
+    run_preflight_with_progress(plan, space_margin_mb, disk_space, &mut sink)
+}
+
+/// Runs all Stage 3 pre-flight checks strictly read-only (zero writes), streaming
+/// periodic verification progress and elapsed time to `progress`.
+pub fn run_preflight_with_progress(
+    plan: &MigrationPlan,
+    space_margin_mb: u64,
+    disk_space: &dyn DiskSpaceProvider,
+    progress: &mut dyn Write,
+) -> Result<PreFlightSummary, ExecuteError> {
+    let preflight_start = Instant::now();
     if plan.schema_version != PLAN_SCHEMA_VERSION {
         return Err(ExecuteError::Domain(
             DomainError::UnsupportedSchemaVersion {
@@ -319,38 +337,75 @@ pub fn run_preflight(
     }
 
     // 2. Inspect planned copy operations (duplicates, destination state, source integrity).
+    let total_ops = plan.copy_operations.len();
+    let total_planned_bytes: u64 = plan
+        .copy_operations
+        .iter()
+        .map(|op| op.source_size_bytes)
+        .fold(0u64, u64::saturating_add);
+    let _ = writeln!(
+        progress,
+        "Pre-flight: verifying {total_ops} planned file(s) ({}) and {} playlist(s)...",
+        report::format_bytes(total_planned_bytes),
+        plan.playlists.len()
+    );
+    let _ = progress.flush();
+
     let mut seen_targets: BTreeSet<CaseFoldedPath> = BTreeSet::new();
     let mut pending_copies: Vec<CopyOperation> = Vec::new();
     let mut already_present: Vec<CopyOperation> = Vec::new();
+    let mut verified_bytes: u64 = 0;
+    let mut last_progress_at = Instant::now();
 
-    for op in &plan.copy_operations {
+    for (idx, op) in plan.copy_operations.iter().enumerate() {
         let folded = CaseFoldedPath::from_relative_path(&op.target_rel_path);
         if !seen_targets.insert(folded) {
             issues.push(PreFlightIssue::DuplicateTargetPath {
                 target_rel_path: op.target_rel_path.clone(),
             });
-            continue;
-        }
-
-        if let Err(issue) = check_destination_ancestors(&resolved_target_root, &op.target_rel_path)
+        } else if let Err(issue) =
+            check_destination_ancestors(&resolved_target_root, &op.target_rel_path)
         {
             issues.push(issue);
-            continue;
-        }
-
-        let dest_path = resolved_target_root.join(op.target_rel_path.to_path_buf());
-        match fs::symlink_metadata(&dest_path) {
-            Ok(meta) if meta.file_type().is_file() => match hasher::hash_file(&dest_path) {
-                Ok((actual_hash, actual_size))
-                    if actual_hash == op.source_hash && actual_size == op.source_size_bytes =>
-                {
-                    already_present.push(op.clone());
-                }
-                Ok((actual_hash, _)) => {
-                    issues.push(PreFlightIssue::DestinationHashConflict {
+        } else {
+            let dest_path = resolved_target_root.join(op.target_rel_path.to_path_buf());
+            match fs::symlink_metadata(&dest_path) {
+                Ok(meta) if meta.file_type().is_file() => match hasher::hash_file(&dest_path) {
+                    Ok((actual_hash, actual_size))
+                        if actual_hash == op.source_hash && actual_size == op.source_size_bytes =>
+                    {
+                        already_present.push(op.clone());
+                    }
+                    Ok((actual_hash, _)) => {
+                        issues.push(PreFlightIssue::DestinationHashConflict {
+                            target_rel_path: op.target_rel_path.clone(),
+                            expected_hash: op.source_hash,
+                            actual_hash,
+                        });
+                    }
+                    Err(source) => {
+                        issues.push(PreFlightIssue::DestinationUnreadable {
+                            target_rel_path: op.target_rel_path.clone(),
+                            path: dest_path,
+                            reason: source.to_string(),
+                        });
+                    }
+                },
+                Ok(_) => {
+                    issues.push(PreFlightIssue::DestinationNotRegularFile {
                         target_rel_path: op.target_rel_path.clone(),
-                        expected_hash: op.source_hash,
-                        actual_hash,
+                        path: dest_path,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Destination does not exist yet: verify source exists, size & hash match plan.
+                    verify_pending_source(op, &mut issues);
+                    pending_copies.push(op.clone());
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
+                    issues.push(PreFlightIssue::DestinationNotRegularFile {
+                        target_rel_path: op.target_rel_path.clone(),
+                        path: dest_path,
                     });
                 }
                 Err(source) => {
@@ -360,31 +415,24 @@ pub fn run_preflight(
                         reason: source.to_string(),
                     });
                 }
-            },
-            Ok(_) => {
-                issues.push(PreFlightIssue::DestinationNotRegularFile {
-                    target_rel_path: op.target_rel_path.clone(),
-                    path: dest_path,
-                });
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // Destination does not exist yet: verify source exists, size & hash match plan.
-                verify_pending_source(op, &mut issues);
-                pending_copies.push(op.clone());
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
-                issues.push(PreFlightIssue::DestinationNotRegularFile {
-                    target_rel_path: op.target_rel_path.clone(),
-                    path: dest_path,
-                });
-            }
-            Err(source) => {
-                issues.push(PreFlightIssue::DestinationUnreadable {
-                    target_rel_path: op.target_rel_path.clone(),
-                    path: dest_path,
-                    reason: source.to_string(),
-                });
-            }
+        }
+
+        verified_bytes = verified_bytes.saturating_add(op.source_size_bytes);
+        let done = idx + 1;
+        if done == total_ops
+            || done.is_multiple_of(PREFLIGHT_PROGRESS_INTERVAL)
+            || last_progress_at.elapsed() >= PROGRESS_TIME_INTERVAL
+        {
+            let _ = writeln!(
+                progress,
+                "Pre-flight: verified {done}/{total_ops} file(s) ({} / {}) [{}]",
+                report::format_bytes(verified_bytes),
+                report::format_bytes(total_planned_bytes),
+                report::format_duration(preflight_start.elapsed())
+            );
+            let _ = progress.flush();
+            last_progress_at = Instant::now();
         }
     }
 
@@ -501,6 +549,18 @@ pub fn run_preflight(
         return Err(ExecuteError::PreFlightFailed { issues });
     }
 
+    let _ = writeln!(
+        progress,
+        "Pre-flight complete in {}: {} to copy ({}), {} already verified, {} playlist(s), {} available.",
+        report::format_duration(preflight_start.elapsed()),
+        pending_copies.len(),
+        report::format_bytes(remaining_copy_bytes),
+        already_present.len(),
+        rendered_playlists.len(),
+        report::format_bytes(available_bytes),
+    );
+    let _ = progress.flush();
+
     Ok(PreFlightSummary {
         pending_copies,
         already_present,
@@ -545,11 +605,19 @@ pub fn execute_plan(
     artifact_writer.validate_markdown_path(&args.report)?;
 
     // Phase 1: Zero-write pre-flight verification.
-    let preflight = run_preflight(plan, args.space_margin_mb, disk_space)?;
+    let total_start = Instant::now();
+    let preflight = run_preflight_with_progress(plan, args.space_margin_mb, disk_space, stdout)?;
+    let preflight_elapsed = total_start.elapsed();
 
     let generated_at = Timestamp::now();
 
     if args.dry_run {
+        let timings = ExecutionTimings {
+            preflight: preflight_elapsed,
+            copy_files: Duration::ZERO,
+            write_playlists: Duration::ZERO,
+            total: total_start.elapsed(),
+        };
         let summary = ExecutionSummary {
             copied_count: 0,
             skipped_already_present_count: preflight.already_present.len() as u64,
@@ -560,13 +628,14 @@ pub fn execute_plan(
         };
         let _ = writeln!(
             stdout,
-            "Dry run passed: {} file(s) to copy ({} bytes), {} already verified, {} playlist(s) to write, {} bytes available ({} bytes required).",
+            "Dry run passed in {}: {} file(s) to copy ({}), {} already verified, {} playlist(s) to write, {} available ({} required).",
+            report::format_duration(timings.total),
             preflight.pending_copies.len(),
-            preflight.remaining_copy_bytes,
+            report::format_bytes(preflight.remaining_copy_bytes),
             preflight.already_present.len(),
             preflight.rendered_playlists.len(),
-            preflight.available_bytes,
-            preflight.required_bytes,
+            report::format_bytes(preflight.available_bytes),
+            report::format_bytes(preflight.required_bytes),
         );
         let _ = stdout.flush();
         return Ok(ExecutionResult {
@@ -577,6 +646,7 @@ pub fn execute_plan(
             events: Vec::new(),
             preflight_required_bytes: preflight.required_bytes,
             preflight_available_bytes: preflight.available_bytes,
+            timings,
         });
     }
 
@@ -599,6 +669,7 @@ pub fn execute_plan(
         Vec::with_capacity(plan.copy_operations.len() + preflight.rendered_playlists.len());
 
     // Process all audio/album-art copy operations in deterministic plan order.
+    let copy_start = Instant::now();
     for op in &plan.copy_operations {
         let kind = match op.kind {
             CopyKind::Audio => ExecutionItemKind::Audio,
@@ -649,8 +720,10 @@ pub fn execute_plan(
 
         record_and_emit(event, &mut summary, &mut events, &mut log_writer, stdout)?;
     }
+    let copy_elapsed = copy_start.elapsed();
 
     // Process all planned `.m3u8` playlists in deterministic plan order.
+    let playlist_start = Instant::now();
     for (target_rel, content) in &preflight.rendered_playlists {
         let event = match library_writer.write_playlist_atomic(target_rel, content) {
             Ok(bytes_written) => ExecutionEvent {
@@ -677,6 +750,14 @@ pub fn execute_plan(
 
         record_and_emit(event, &mut summary, &mut events, &mut log_writer, stdout)?;
     }
+    let playlists_elapsed = playlist_start.elapsed();
+
+    let timings = ExecutionTimings {
+        preflight: preflight_elapsed,
+        copy_files: copy_elapsed,
+        write_playlists: playlists_elapsed,
+        total: total_start.elapsed(),
+    };
 
     // Phase 3: Write execution_report.md.
     let report_md = report::render_execution_report(
@@ -685,6 +766,7 @@ pub fn execute_plan(
         &plan.target_root,
         &summary,
         &events,
+        &timings,
     );
     artifact_writer.write_markdown_report(&args.report, &report_md)?;
 
@@ -696,6 +778,7 @@ pub fn execute_plan(
         events,
         preflight_required_bytes: preflight.required_bytes,
         preflight_available_bytes: preflight.available_bytes,
+        timings,
     })
 }
 
@@ -1170,7 +1253,11 @@ mod tests {
         assert!(!target_root.exists());
         assert!(!log_path.exists());
         assert!(!report_path.exists());
-        assert!(String::from_utf8_lossy(&dry_stdout).contains("Dry run passed"));
+        let dry_stdout_str = String::from_utf8_lossy(&dry_stdout);
+        assert!(dry_stdout_str.contains("Pre-flight: verifying 2 planned file(s)"));
+        assert!(dry_stdout_str.contains("Pre-flight: verified 2/2 file(s)"));
+        assert!(dry_stdout_str.contains("Pre-flight complete in "));
+        assert!(dry_stdout_str.contains("Dry run passed in "));
 
         // 2. Real execution copies both files, writes playlist, log, report, and [SUCCESS] lines
         let run_args = ExecuteArgs {

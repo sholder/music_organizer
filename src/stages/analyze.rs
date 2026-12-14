@@ -1,6 +1,7 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -57,58 +58,63 @@ impl AnalyzeError {
     }
 }
 
+const ANALYZE_PROGRESS_INTERVAL: usize = 50;
+const PROGRESS_TIME_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Performs read-only Stage 1 analysis across `roots` and builds a deterministic
 /// [`AnalysisCatalog`].
 pub fn build_analysis_catalog(roots: &[SourceRoot], created_at: Timestamp) -> AnalysisCatalog {
+    let mut sink = io::sink();
+    build_analysis_catalog_with_progress(roots, created_at, &mut sink)
+}
+
+/// Performs read-only Stage 1 analysis across `roots`, streaming periodic progress
+/// updates to `progress` so large libraries never appear hung.
+pub fn build_analysis_catalog_with_progress(
+    roots: &[SourceRoot],
+    created_at: Timestamp,
+    progress: &mut dyn Write,
+) -> AnalysisCatalog {
     let mut catalog = AnalysisCatalog::new(created_at);
     catalog.roots = roots.to_vec();
 
     for root in roots {
+        let root_start = Instant::now();
+        let _ = writeln!(
+            progress,
+            "Scanning root '{}' ({})...",
+            root.id,
+            root.root_path.display()
+        );
+        let _ = progress.flush();
+
         let scanned = scanner::scan_root(&root.id, &root.root_path);
         merge_ignored_summary(&mut catalog.ignored_summary, &scanned.ignored_summary);
         catalog.errors.extend(scanned.errors);
 
-        for audio in scanned.audio_files {
-            let (content_hash, size_bytes) = match hasher::hash_file(&audio.abs_path) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    catalog.errors.push(AnalysisError {
-                        root_id: root.id.clone(),
-                        rel_path: audio.rel_path,
-                        kind: AnalysisErrorKind::Io,
-                        message: format!("failed to hash audio file: {err}"),
-                    });
-                    continue;
-                }
-            };
+        let total_audio = scanned.audio_files.len();
+        let mut last_progress_at = Instant::now();
 
-            let probed = match audio_probe::probe_audio_file(&audio.abs_path, audio.format) {
-                Ok(probed) => probed,
-                Err(err) => {
-                    let kind = match err {
-                        AudioProbeError::Io(_) => AnalysisErrorKind::Io,
-                        AudioProbeError::Probe(_) => AnalysisErrorKind::AudioProbe,
-                    };
-                    catalog.errors.push(AnalysisError {
-                        root_id: root.id.clone(),
-                        rel_path: audio.rel_path,
-                        kind,
-                        message: err.to_string(),
-                    });
-                    continue;
-                }
-            };
+        for (idx, audio) in scanned.audio_files.into_iter().enumerate() {
+            match analyze_audio_file(&root.id, audio) {
+                Ok(record) => catalog.audio_files.push(record),
+                Err(err) => catalog.errors.push(err),
+            }
 
-            catalog.audio_files.push(AudioFileRecord {
-                root_id: root.id.clone(),
-                rel_path: audio.rel_path,
-                size_bytes,
-                content_hash,
-                properties: probed.properties,
-                tags: probed.tags,
-                parent_folder_name: audio.parent_folder_name,
-                original_filename: audio.original_filename,
-            });
+            let done = idx + 1;
+            if done == total_audio
+                || done.is_multiple_of(ANALYZE_PROGRESS_INTERVAL)
+                || last_progress_at.elapsed() >= PROGRESS_TIME_INTERVAL
+            {
+                let _ = writeln!(
+                    progress,
+                    "Analyzing '{}': {done}/{total_audio} audio file(s) [{}]",
+                    root.id,
+                    report::format_duration(root_start.elapsed())
+                );
+                let _ = progress.flush();
+                last_progress_at = Instant::now();
+            }
         }
 
         for art in scanned.album_art {
@@ -280,13 +286,54 @@ pub fn run_analyze(args: &AnalyzeArgs) -> Result<AnalysisCatalog, AnalyzeError> 
     writer.validate_json_path(&args.output)?;
     writer.validate_markdown_path(&args.report)?;
 
-    let catalog = build_analysis_catalog(&roots, Timestamp::now());
+    let catalog = {
+        let stdout = io::stdout();
+        let mut handle = stdout.lock();
+        build_analysis_catalog_with_progress(&roots, Timestamp::now(), &mut handle)
+    };
     let markdown = report::render_analysis_report(&catalog);
 
     writer.write_analysis_catalog(&args.output, &catalog)?;
     writer.write_markdown_report(&args.report, &markdown)?;
 
     Ok(catalog)
+}
+
+fn analyze_audio_file(
+    root_id: &SourceRootId,
+    audio: scanner::DiscoveredAudio,
+) -> Result<AudioFileRecord, AnalysisError> {
+    let (content_hash, size_bytes) =
+        hasher::hash_file(&audio.abs_path).map_err(|err| AnalysisError {
+            root_id: root_id.clone(),
+            rel_path: audio.rel_path.clone(),
+            kind: AnalysisErrorKind::Io,
+            message: format!("failed to hash audio file: {err}"),
+        })?;
+
+    let probed = audio_probe::probe_audio_file(&audio.abs_path, audio.format).map_err(|err| {
+        let kind = match err {
+            AudioProbeError::Io(_) => AnalysisErrorKind::Io,
+            AudioProbeError::Probe(_) => AnalysisErrorKind::AudioProbe,
+        };
+        AnalysisError {
+            root_id: root_id.clone(),
+            rel_path: audio.rel_path.clone(),
+            kind,
+            message: err.to_string(),
+        }
+    })?;
+
+    Ok(AudioFileRecord {
+        root_id: root_id.clone(),
+        rel_path: audio.rel_path,
+        size_bytes,
+        content_hash,
+        properties: probed.properties,
+        tags: probed.tags,
+        parent_folder_name: audio.parent_folder_name,
+        original_filename: audio.original_filename,
+    })
 }
 
 fn validate_existing_dir(path: &Path) -> Result<PathBuf, AnalyzeError> {
@@ -542,5 +589,52 @@ mod tests {
         let err = run_analyze(&args).expect_err("must propagate non-NotFound metadata error");
         assert!(matches!(err, AnalyzeError::RootIo { .. }));
         assert_eq!(err.exit_code(), EXIT_RUNTIME_ERROR);
+    }
+
+    #[test]
+    fn build_analysis_catalog_with_progress_emits_periodic_final_error_and_empty_root_lines() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let empty_root = tmp.path().join("EmptyRoot");
+        let batch_root = tmp.path().join("BatchRoot");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        std::fs::create_dir_all(&batch_root).unwrap();
+
+        // 51 files: files 50 and 51 (final file) are intentionally corrupt so we verify
+        // periodic (50/51) and final (51/51) progress updates are never skipped on errors.
+        for i in 1..=51u32 {
+            let path = batch_root.join(format!("track_{i:02}.wav"));
+            if i == 50 || i == 51 {
+                std::fs::write(&path, b"corrupt-wav-bytes").unwrap();
+            } else {
+                std::fs::write(&path, make_valid_wav_bytes()).unwrap();
+            }
+        }
+
+        let roots = vec![
+            SourceRoot {
+                id: SourceRootId::new("empty-1").unwrap(),
+                role: SourceRole::TakeoutExport,
+                root_path: empty_root,
+            },
+            SourceRoot {
+                id: SourceRootId::new("batch-1").unwrap(),
+                role: SourceRole::TakeoutExport,
+                root_path: batch_root,
+            },
+        ];
+
+        let mut progress = Vec::new();
+        let ts = Timestamp::parse_rfc3339("2026-06-01T12:00:00Z").unwrap();
+        let catalog = build_analysis_catalog_with_progress(&roots, ts, &mut progress);
+
+        assert_eq!(catalog.audio_files.len(), 49);
+        assert_eq!(catalog.errors.len(), 2);
+
+        let out = String::from_utf8_lossy(&progress);
+        assert!(out.contains("Scanning root 'empty-1'"));
+        assert!(!out.contains("Analyzing 'empty-1'"));
+        assert!(out.contains("Scanning root 'batch-1'"));
+        assert!(out.contains("Analyzing 'batch-1': 50/51 audio file(s)"));
+        assert!(out.contains("Analyzing 'batch-1': 51/51 audio file(s)"));
     }
 }

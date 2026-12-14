@@ -1,7 +1,23 @@
 # Music Organizer
 
-`music_organizer` provides one or more Rust CLI tools used to examine and
-organize audio files and playlist data exported from YouTube Music.
+`music_organizer` is a Rust CLI tool for consolidating Google Takeout YouTube
+Music exports and existing `<Album>/` libraries into a unified, cross-platform
+`<Artist>/<Album>/` music library with offline `.m3u8` playlists—strictly
+without modifying source files or embedded audio tags.
+
+## Three-Stage Workflow
+
+1. **Stage 1 (`analyze`)**: Read-only scan across Takeout folders and existing
+   libraries; computes BLAKE3 hashes, probes embedded audio tags, parses Takeout
+   CSVs, and writes `analysis.json` + `analysis_report.md`.
+1. **Stage 2 (`plan`)**: Pure planning pass performing exact deduplication,
+   quality-ranked collision resolution, optional `--use-takeout-csv` tag
+   fallback, manual `overrides.toml` review (`--init-overrides`), and offline
+   playlist matching; writes `plan.json` + `plan_report.md`.
+1. **Stage 3 (`execute`)**: Zero-write pre-flight verification (with `--dry-run`
+   and live progress), atomic bit-for-bit verified copies with post-sync disk
+   re-read hashing, atomic `.m3u8` playlist generation, JSONL audit logging, and
+   `execution_report.md` with phase timings.
 
 ## Tooling & Documentation
 
@@ -13,7 +29,7 @@ Docker Sandbox workflows.
   functional requirements.
 - [Design Document](docs/design_doc.md): Architecture, domain models, and module
   responsibilities.
-- [Current Work](docs/current_work.md): Project status, active phase, and unit
-  test counts.
-- [Running & Development](docs/running.md): Prerequisites, `just` recipes, and
-  Docker Sandbox (`sbx`) usage.
+- [Current Work](docs/current_work.md): Project status, completed milestones,
+  and unit/integration test counts.
+- [Running & Development](docs/running.md): Prerequisites, CLI usage examples,
+  `just` recipes, and Docker Sandbox (`sbx`) usage.

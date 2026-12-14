@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +92,15 @@ impl ExecutionSummary {
     pub fn has_failures(&self) -> bool {
         self.failed_count > 0
     }
+}
+
+/// Wall-clock phase durations captured during a Stage 3 (`execute`) run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecutionTimings {
+    pub preflight: Duration,
+    pub copy_files: Duration,
+    pub write_playlists: Duration,
+    pub total: Duration,
 }
 
 #[cfg(test)]
