@@ -85,5 +85,18 @@ representations):
   with explicit types and validation that return clear errors when invariants
   are violated, rather than silently falling back to default primitives.
 
-CLI batch processing tools **must** output real-time progress status to stdout
-for each processed file (`[SUCCESS] <filename>` or `[FAILURE] <filename>`).
+CLI batch processing tools **must** keep stdout responsive and informative:
+
+- Output real-time per-item status to stdout during execution loops
+  (`[SUCCESS] <filename>` or `[FAILURE] <filename>`).
+- Emit periodic flushed progress updates (by item count and/or wall-clock
+  interval, plus final completion) during long-running read-only phases such as
+  scanning, hashing, and pre-flight verification—even in `--dry-run` mode—and
+  ensure per-item errors do not skip progress updates.
+- Record and report wall-clock stage/phase elapsed durations (using typed
+  `std::time::Duration`) in CLI summaries and execution reports.
+
+Design human-facing Markdown reports and generated starter configuration files
+around actionable triage: separate high-priority blockers from optional
+refinements, and summarize high-volume non-actionable lists as counts while
+preserving complete raw records in machine-readable JSON artifacts.
