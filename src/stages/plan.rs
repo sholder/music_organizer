@@ -828,8 +828,8 @@ pub fn build_migration_plan(
 }
 
 /// Renders a valid, commented starter `overrides.toml` file pre-populated with
-/// missing-tag files (and inferred suggestions), non-identical collisions, and
-/// unresolved/ambiguous playlist `Video ID`s.
+/// missing-tag files (separated into unsorted vs. placed), non-identical collisions,
+/// and actionable ambiguous playlist `Video ID`s.
 pub fn render_starter_overrides(plan: &MigrationPlan) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -941,7 +941,7 @@ pub fn render_starter_overrides(plan: &MigrationPlan) -> String {
         }
     }
 
-    // 3. Playlist overrides (unresolved Video IDs & ambiguous matches)
+    // 3. Playlist overrides (actionable ambiguous matches only; streaming-only unresolved IDs omitted)
     let _ = writeln!(
         out,
         "# ---------------------------------------------------------------------------"
@@ -970,11 +970,8 @@ pub fn render_starter_overrides(plan: &MigrationPlan) -> String {
         }
     }
 
-    if unresolved.is_empty() && ambiguous.is_empty() {
-        let _ = writeln!(
-            out,
-            "# No unresolved or ambiguous playlist Video IDs detected.\n"
-        );
+    if ambiguous.is_empty() {
+        let _ = writeln!(out, "# No ambiguous playlist matches detected.\n");
     } else {
         for (vid, candidates) in ambiguous {
             let _ = writeln!(
@@ -993,16 +990,14 @@ pub fn render_starter_overrides(plan: &MigrationPlan) -> String {
             let _ = writeln!(out, "# video_id = {}", toml_quote(vid.as_str()));
             let _ = writeln!(out, "# target_rel_path = {}\n", toml_quote(suggested));
         }
-        for vid in unresolved {
-            let _ = writeln!(
-                out,
-                "# Unresolved Video ID '{}'",
-                sanitize_toml_comment(vid.as_str())
-            );
-            let _ = writeln!(out, "# [[playlist_overrides]]");
-            let _ = writeln!(out, "# video_id = {}", toml_quote(vid.as_str()));
-            let _ = writeln!(out, "# target_rel_path = \"Artist/Album/01 - Song.mp3\"\n");
-        }
+    }
+
+    if !unresolved.is_empty() {
+        let _ = writeln!(
+            out,
+            "# Note: {} distinct unresolved Video ID(s) (streaming-only tracks) omitted; see plan.json to map one manually.\n",
+            unresolved.len()
+        );
     }
 
     // 4. Exclusions
@@ -2037,7 +2032,13 @@ mod tests {
             "generated starter overrides.toml must parse cleanly:\n{starter_toml}"
         );
         assert!(starter_toml.contains("Blake Neely"));
-        assert!(starter_toml.contains("unknownVid"));
+        assert_eq!(plan.playlists[0].unresolved_video_ids.len(), 1);
+        assert_eq!(
+            plan.playlists[0].unresolved_video_ids[0].as_str(),
+            "unknownVid"
+        );
+        assert!(!starter_toml.contains("unknownVid"));
+        assert!(starter_toml.contains("1 distinct unresolved Video ID(s)"));
     }
 
     #[test]
@@ -2759,5 +2760,96 @@ mod tests {
             starter_unsorted[p_pos3..c_pos3]
                 .contains("# No placed tracks with incomplete embedded tags.")
         );
+    }
+
+    #[test]
+    fn render_starter_overrides_emits_only_ambiguous_playlist_overrides_and_omits_unresolved_ids() {
+        use crate::domain::plan::{AmbiguousPlaylistEntry, PlannedPlaylist};
+
+        let ts = Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap();
+
+        // 1. Both ambiguous and unresolved IDs (including overlapping unresolved ID across playlists)
+        let mut plan_mixed = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_mixed.playlists = vec![
+            PlannedPlaylist {
+                playlist_name: "Mix A".into(),
+                target_rel_path: RelativePath::new("Playlists/Mix A.m3u8").unwrap(),
+                matched_entries: Vec::new(),
+                unmatched_entries: Vec::new(),
+                unresolved_video_ids: vec![
+                    VideoId::new("vidStreamA1").unwrap(),
+                    VideoId::new("vidStreamDup").unwrap(),
+                ],
+                ambiguous_entries: vec![AmbiguousPlaylistEntry {
+                    video_id: VideoId::new("vidAmbPick").unwrap(),
+                    title: Some("C'mon Kid".into()),
+                    album: None,
+                    artists: vec!["Dave Hause".into()],
+                    candidate_targets: vec![
+                        RelativePath::new("Dave Hause/A/01 - C'mon Kid.mp3").unwrap(),
+                        RelativePath::new("Various Artists/B/01 - C'mon Kid.mp3").unwrap(),
+                    ],
+                }],
+            },
+            PlannedPlaylist {
+                playlist_name: "Mix B".into(),
+                target_rel_path: RelativePath::new("Playlists/Mix B.m3u8").unwrap(),
+                matched_entries: Vec::new(),
+                unmatched_entries: Vec::new(),
+                unresolved_video_ids: vec![VideoId::new("vidStreamDup").unwrap()],
+                ambiguous_entries: Vec::new(),
+            },
+        ];
+
+        let starter_mixed = render_starter_overrides(&plan_mixed);
+        assert!(
+            OverridesConfig::from_toml_str(&starter_mixed).is_ok(),
+            "starter TOML must remain valid:\n{starter_mixed}"
+        );
+        let pl_pos = starter_mixed
+            .find("# Playlist Overrides")
+            .expect("playlist overrides header");
+        let excl_pos = starter_mixed
+            .find("[exclusions]")
+            .expect("exclusions header");
+        let pl_section = &starter_mixed[pl_pos..excl_pos];
+
+        assert!(pl_section.contains("# [[playlist_overrides]]"));
+        assert!(pl_section.contains("# video_id = \"vidAmbPick\""));
+        assert!(pl_section.contains("Dave Hause/A/01 - C'mon Kid.mp3"));
+        assert!(pl_section.contains("Various Artists/B/01 - C'mon Kid.mp3"));
+        assert!(pl_section.contains("2 distinct unresolved Video ID(s)"));
+        assert!(!pl_section.contains("vidStreamA1"));
+        assert!(!pl_section.contains("vidStreamDup"));
+
+        // 2. Only unresolved IDs (0 ambiguous): zero [[playlist_overrides]] blocks, concise note
+        let mut plan_only_unres = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_only_unres.playlists = vec![PlannedPlaylist {
+            playlist_name: "Streaming Only".into(),
+            target_rel_path: RelativePath::new("Playlists/Streaming Only.m3u8").unwrap(),
+            matched_entries: Vec::new(),
+            unmatched_entries: Vec::new(),
+            unresolved_video_ids: vec![VideoId::new("vidOnlyStream").unwrap()],
+            ambiguous_entries: Vec::new(),
+        }];
+        let starter_unres = render_starter_overrides(&plan_only_unres);
+        assert!(OverridesConfig::from_toml_str(&starter_unres).is_ok());
+        let pl_pos2 = starter_unres.find("# Playlist Overrides").unwrap();
+        let excl_pos2 = starter_unres.find("[exclusions]").unwrap();
+        let pl_section2 = &starter_unres[pl_pos2..excl_pos2];
+        assert!(pl_section2.contains("# No ambiguous playlist matches detected."));
+        assert!(pl_section2.contains("1 distinct unresolved Video ID(s)"));
+        assert!(!pl_section2.contains("# [[playlist_overrides]]"));
+        assert!(!pl_section2.contains("vidOnlyStream"));
+
+        // 3. No ambiguous and no unresolved: clean empty message, no omission note
+        let plan_empty = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        let starter_empty = render_starter_overrides(&plan_empty);
+        assert!(OverridesConfig::from_toml_str(&starter_empty).is_ok());
+        let pl_pos3 = starter_empty.find("# Playlist Overrides").unwrap();
+        let excl_pos3 = starter_empty.find("[exclusions]").unwrap();
+        let pl_section3 = &starter_empty[pl_pos3..excl_pos3];
+        assert!(pl_section3.contains("# No ambiguous playlist matches detected."));
+        assert!(!pl_section3.contains("distinct unresolved Video ID(s)"));
     }
 }

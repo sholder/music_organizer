@@ -2,9 +2,8 @@
 
 ## Project Status
 
-- **Active Phase**: Stage 2 Usability FRs (`FR-01`–`FR-03`), then Phase 5 (Stage
-  3: `execute`)
-- **Unit Tests**: `107 passed; 0 failed` (`src/lib.rs`), plus
+- **Active Phase**: Ready for Phase 5 (Stage 3: `execute`)
+- **Unit Tests**: `109 passed; 0 failed` (`src/lib.rs`), plus
   `17 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`,
   `tests/write_boundary_audit.rs`) via `just test`
@@ -50,7 +49,7 @@
   `_Unsorted/` (missing Artist or Album) are surfaced separately from tracks
   already placed in `<Artist>/<Album>/` that are only missing `track_number` or
   `title`.
-- [ ] **FR-03: Trim streaming-only unresolved playlist Video IDs from reports
+- [x] **FR-03: Trim streaming-only unresolved playlist Video IDs from reports
   and starter overrides** — Keep full per-playlist coverage counts and the
   actionable `Ambiguous Playlist Matches` table in `plan_report.md`, but
   summarize streaming-only `Unresolved` Video IDs as counts rather than listing

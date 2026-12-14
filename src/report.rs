@@ -471,29 +471,29 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
             let _ = writeln!(out);
         }
 
-        let mut unresolved_by_vid: BTreeMap<&VideoId, BTreeSet<&str>> = BTreeMap::new();
+        let mut distinct_unresolved: BTreeSet<&VideoId> = BTreeSet::new();
+        let mut unresolved_entries_total: usize = 0;
+        let mut affected_playlists: usize = 0;
         for pl in &plan.playlists {
-            for vid in &pl.unresolved_video_ids {
-                unresolved_by_vid
-                    .entry(vid)
-                    .or_default()
-                    .insert(pl.playlist_name.as_str());
+            if !pl.unresolved_video_ids.is_empty() {
+                affected_playlists += 1;
+                unresolved_entries_total += pl.unresolved_video_ids.len();
+                for vid in &pl.unresolved_video_ids {
+                    distinct_unresolved.insert(vid);
+                }
             }
         }
-        if !unresolved_by_vid.is_empty() {
+        if !distinct_unresolved.is_empty() {
             let _ = writeln!(out, "### Unresolved Playlist Video IDs\n");
-            let _ = writeln!(out, "| Video ID | Playlists |");
-            let _ = writeln!(out, "| --- | --- |");
-            for (vid, pls) in unresolved_by_vid {
-                let pl_list: Vec<&str> = pls.into_iter().collect();
-                let _ = writeln!(
-                    out,
-                    "| {} | {} |",
-                    format_md_code_cell(vid.as_str()),
-                    escape_md_cell(&pl_list.join(", "))
-                );
-            }
-            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "- **Distinct Unresolved Video IDs**: `{}` across `{affected_playlists}` playlist(s) (`{unresolved_entries_total}` total entries; likely streaming-only YouTube Music tracks without companion metadata).",
+                distinct_unresolved.len()
+            );
+            let _ = writeln!(
+                out,
+                "- Full per-playlist Video ID lists are preserved in `plan.json`.\n"
+            );
         }
 
         let has_unmatched = plan
@@ -1097,7 +1097,8 @@ mod tests {
             "`vidAmb`",
             "`Band/A/01 - Dup.mp3`",
             "### Unresolved Playlist Video IDs",
-            "`vidUnres`",
+            "- **Distinct Unresolved Video IDs**: `1` across `1` playlist(s) (`1` total entries",
+            "plan.json",
             "### Unmatched Local Playlist Entries",
             "`vidStream`",
         ];
@@ -1108,6 +1109,10 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "missing {missing:?} in:\n{md}");
+        assert!(
+            !md.contains("vidUnres"),
+            "unresolved raw Video ID must not be dumped into plan_report.md:\n{md}"
+        );
     }
 
     #[test]
@@ -1193,5 +1198,102 @@ mod tests {
             .find("## Playlists")
             .expect("playlists heading");
         assert!(md_only_unsorted[p_pos2..playlists_pos].contains("None."));
+    }
+
+    #[test]
+    fn render_plan_report_summarizes_unresolved_video_ids_without_listing_raw_ids() {
+        use crate::domain::plan::{AmbiguousPlaylistEntry, PlannedPlaylist};
+
+        let ts = Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap();
+        let mut plan = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan.playlists = vec![
+            PlannedPlaylist {
+                playlist_name: "Roadtrip".into(),
+                target_rel_path: RelativePath::new("Playlists/Roadtrip.m3u8").unwrap(),
+                matched_entries: Vec::new(),
+                unmatched_entries: Vec::new(),
+                unresolved_video_ids: vec![
+                    VideoId::new("vidShared01").unwrap(),
+                    VideoId::new("vidOnlyA002").unwrap(),
+                ],
+                ambiguous_entries: vec![AmbiguousPlaylistEntry {
+                    video_id: VideoId::new("vidAmb00001").unwrap(),
+                    title: Some("C'mon Kid".into()),
+                    album: None,
+                    artists: vec!["Dave Hause".into()],
+                    candidate_targets: vec![
+                        RelativePath::new("Dave Hause/A/01 - C'mon Kid.mp3").unwrap(),
+                        RelativePath::new("Various Artists/B/01 - C'mon Kid.mp3").unwrap(),
+                    ],
+                }],
+            },
+            PlannedPlaylist {
+                playlist_name: "Workout".into(),
+                target_rel_path: RelativePath::new("Playlists/Workout.m3u8").unwrap(),
+                matched_entries: Vec::new(),
+                unmatched_entries: Vec::new(),
+                unresolved_video_ids: vec![
+                    VideoId::new("vidShared01").unwrap(),
+                    VideoId::new("vidOnlyB003").unwrap(),
+                ],
+                ambiguous_entries: Vec::new(),
+            },
+            PlannedPlaylist {
+                playlist_name: "Clean Local".into(),
+                target_rel_path: RelativePath::new("Playlists/Clean Local.m3u8").unwrap(),
+                matched_entries: Vec::new(),
+                unmatched_entries: Vec::new(),
+                unresolved_video_ids: Vec::new(),
+                ambiguous_entries: Vec::new(),
+            },
+        ];
+
+        let md = render_plan_report(&plan);
+
+        // Per-playlist table preserves exact unresolved counts (including unaffected playlist)
+        assert!(md.contains("| Roadtrip | `Playlists/Roadtrip.m3u8` | 0 | 0 | 2 | 1 |"));
+        assert!(md.contains("| Workout | `Playlists/Workout.m3u8` | 0 | 0 | 2 | 0 |"));
+        assert!(md.contains("| Clean Local | `Playlists/Clean Local.m3u8` | 0 | 0 | 0 | 0 |"));
+
+        // Actionable Ambiguous table still lists vidAmb00001
+        assert!(md.contains("### Ambiguous Playlist Matches"));
+        assert!(md.contains("`vidAmb00001`"));
+
+        // Unresolved section summarizes counts (3 distinct across 2 affected playlists, not 3,
+        // 4 total entries) and does NOT list raw unresolved Video IDs
+        let unres_pos = md
+            .find("### Unresolved Playlist Video IDs")
+            .expect("unresolved subsection");
+        let dedup_pos = md
+            .find("## Deduplication & Incremental Target Summary")
+            .expect("dedup section");
+        let unres_section = &md[unres_pos..dedup_pos];
+        assert!(
+            unres_section.contains(
+                "- **Distinct Unresolved Video IDs**: `3` across `2` playlist(s) (`4` total entries"
+            ),
+            "unexpected unresolved summary:\n{unres_section}"
+        );
+        assert!(unres_section.contains("plan.json"));
+        for raw_vid in ["vidShared01", "vidOnlyA002", "vidOnlyB003"] {
+            assert!(
+                !md.contains(raw_vid),
+                "raw unresolved Video ID {raw_vid} must not appear in plan_report.md"
+            );
+        }
+
+        // Non-empty playlists with zero unresolved IDs omit the Unresolved subsection entirely
+        let mut plan_no_unres = MigrationPlan::new(ts, ts, PathBuf::from("/dst/unified"));
+        plan_no_unres.playlists = vec![PlannedPlaylist {
+            playlist_name: "Clean Local".into(),
+            target_rel_path: RelativePath::new("Playlists/Clean Local.m3u8").unwrap(),
+            matched_entries: Vec::new(),
+            unmatched_entries: Vec::new(),
+            unresolved_video_ids: Vec::new(),
+            ambiguous_entries: Vec::new(),
+        }];
+        let md_no_unres = render_plan_report(&plan_no_unres);
+        assert!(md_no_unres.contains("| Clean Local | `Playlists/Clean Local.m3u8` |"));
+        assert!(!md_no_unres.contains("### Unresolved Playlist Video IDs"));
     }
 }

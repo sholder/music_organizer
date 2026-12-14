@@ -268,10 +268,24 @@ vid_unknown,2020-07-22T01:17:12+00:00
     );
     assert_eq!(plan1.playlists[0].unmatched_entries.len(), 1);
     assert_eq!(plan1.playlists[0].unresolved_video_ids.len(), 1);
+    assert_eq!(
+        plan1.playlists[0].unresolved_video_ids[0].as_str(),
+        "vid_unknown"
+    );
 
-    // Starter overrides.toml parses cleanly and refuses overwrite on second run
+    // FR-03: plan_report.md summarizes unresolved IDs as counts without dumping raw IDs,
+    // while plan.json preserves them
+    let plan1_report = std::fs::read_to_string(&plan1_md).expect("read plan1 report");
+    assert!(
+        plan1_report.contains("- **Distinct Unresolved Video IDs**: `1` across `1` playlist(s)")
+    );
+    assert!(!plan1_report.contains("vid_unknown"));
+
+    // Starter overrides.toml parses cleanly, omits streaming-only unresolved IDs, and refuses overwrite
     let starter_raw = std::fs::read_to_string(&overrides_toml).expect("read starter overrides");
     assert!(OverridesConfig::from_toml_str(&starter_raw).is_ok());
+    assert!(!starter_raw.contains("vid_unknown"));
+    assert!(starter_raw.contains("1 distinct unresolved Video ID(s)"));
 
     let overwrite_attempt = bin()
         .arg("plan")

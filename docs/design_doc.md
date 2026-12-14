@@ -94,15 +94,20 @@ music_organizer plan \
   --target-root <DIR> \
   [--overrides overrides.toml] \
   [--unsorted-dir _Unsorted] \
+  [--use-takeout-csv] \
   [--init-overrides overrides.toml] \
   [--output plan.json] \
   [--report plan_report.md]
 ```
 
+- `--use-takeout-csv` (optional) fills missing embedded tags (`artist`, `album`,
+  `title`) on Takeout-originated audio files from exact companion CSV matches
+  (`overrides.toml` > embedded tags > `CompanionCsv`).
 - `--init-overrides <FILE>` (optional) writes a commented starter TOML file
-  pre-populated with discovered missing-tag files (and inferred suggestions),
-  non-identical collisions, and unresolved playlist `Video ID`s. Refuses to
-  overwrite an existing file to protect prior manual edits.
+  pre-populated with missing-tag files (separated into unsorted vs. placed
+  sections), non-identical collisions, and actionable ambiguous playlist matches
+  (omitting streaming-only unresolved `Video ID`s, which remain in `plan.json`).
+  Refuses to overwrite an existing file to protect prior manual edits.
 
 ### 3.3 `music_organizer execute`
 
