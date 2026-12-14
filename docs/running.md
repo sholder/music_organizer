@@ -30,8 +30,14 @@ just fmt
 # Run full verification suite (lint + test)
 just check
 
-# Build and run the CLI with arguments
+# Build and run the CLI with arguments (debug build)
 just run -- --help
+
+# Build an optimized release binary
+just build-release
+
+# Build and run the CLI with arguments (optimized release build, recommended for large libraries)
+just run-release -- --help
 
 # Clean Cargo build artifacts
 just clean
@@ -41,18 +47,19 @@ just clean
 
 Keep generated artifacts (`analysis.json`, `plan.json`, `overrides.toml`,
 `*_report.md`, `execution_log.jsonl`) in a working directory outside all source
-roots and `--target-root`:
+roots and `--target-root`. Use `just run-release` (optimized release build) for
+real multi-gigabyte libraries:
 
 ```bash
 # Stage 1: Read-only discovery & BLAKE3 catalog
-just run -- analyze \
+just run-release analyze \
   --takeout /path/to/Takeout \
   --existing-library /path/to/existing-music \
   --output ./work/analysis.json \
   --report ./work/analysis_report.md
 
 # Stage 2 (pass 1): Build migration plan & starter overrides.toml
-just run -- plan \
+just run-release plan \
   --analysis ./work/analysis.json \
   --target-root /path/to/UnifiedLibrary \
   --use-takeout-csv \
@@ -61,7 +68,7 @@ just run -- plan \
   --report ./work/plan_report.md
 
 # Stage 2 (pass 2, optional): Re-plan after editing overrides.toml
-just run -- plan \
+just run-release plan \
   --analysis ./work/analysis.json \
   --target-root /path/to/UnifiedLibrary \
   --use-takeout-csv \
@@ -70,14 +77,14 @@ just run -- plan \
   --report ./work/plan_report.md
 
 # Stage 3 (dry run): Verify sources, target space, and conflicts (zero writes)
-just run -- execute \
+just run-release execute \
   --plan ./work/plan.json \
   --dry-run \
   --log ./work/execution_log.jsonl \
   --report ./work/execution_report.md
 
 # Stage 3 (execute): Perform verified atomic copies and generate .m3u8 playlists
-just run -- execute \
+just run-release execute \
   --plan ./work/plan.json \
   --log ./work/execution_log.jsonl \
   --report ./work/execution_report.md

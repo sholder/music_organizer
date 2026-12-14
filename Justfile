@@ -21,10 +21,19 @@ fmt:
 # Run complete verification suite (lint + test)
 check: lint test
 
-# Build and run the CLI forwarding positional arguments
+# Build and run the CLI (debug build) forwarding positional arguments
 [positional-arguments]
 run *args:
     cargo run -- "$@"
+
+# Build an optimized release binary
+build-release:
+    cargo build --release
+
+# Build and run the CLI (optimized release build) forwarding positional arguments
+[positional-arguments]
+run-release *args:
+    cargo run --release -- "$@"
 
 # Clean build artifacts
 clean:
