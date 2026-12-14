@@ -54,9 +54,28 @@ fn main() -> ExitCode {
                 ExitCode::from(err.exit_code())
             }
         },
-        ValidatedCommand::Execute(_) => {
-            eprintln!("error: Stage 3 (execute) is not yet implemented (scheduled for Phase 5)");
-            ExitCode::from(EXIT_RUNTIME_ERROR)
-        }
+        ValidatedCommand::Execute(args) => match stages::execute::run_execute(&args) {
+            Ok(result) => {
+                if !result.summary.dry_run {
+                    println!(
+                        "Executed plan: {} copied ({} bytes), {} skipped (already verified), {} playlist(s) written, {} failed.",
+                        result.summary.copied_count,
+                        result.summary.total_bytes_copied,
+                        result.summary.skipped_already_present_count,
+                        result.summary.playlists_written_count,
+                        result.summary.failed_count,
+                    );
+                }
+                if result.summary.has_failures() {
+                    ExitCode::from(EXIT_RUNTIME_ERROR)
+                } else {
+                    ExitCode::from(EXIT_OK)
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(err.exit_code())
+            }
+        },
     }
 }

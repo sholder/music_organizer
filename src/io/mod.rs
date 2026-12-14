@@ -1,6 +1,7 @@
 pub mod artifact_writer;
 pub mod audio_probe;
 pub mod csv_parser;
+pub mod disk_space;
 pub mod hasher;
 pub mod scanner;
 

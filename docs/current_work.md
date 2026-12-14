@@ -2,10 +2,11 @@
 
 ## Project Status
 
-- **Active Phase**: Ready for Phase 5 (Stage 3: `execute`)
-- **Unit Tests**: `109 passed; 0 failed` (`src/lib.rs`), plus
-  `17 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
-  `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`,
+- **Active Phase**: Ready for Phase 6 (End-to-end integration hardening and
+  documentation sync)
+- **Unit Tests**: `125 passed; 0 failed` (`src/lib.rs`), plus
+  `19 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+  `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`, `tests/stage3_execute.rs`,
   `tests/write_boundary_audit.rs`) via `just test`
 
 ## Environment Summary
@@ -29,7 +30,7 @@
   and Takeout CSV parsing
 - [x] Phase 4: Stage 2 (`plan`) — inference, deduplication, collisions,
   overrides, and offline playlist matching
-- [ ] Phase 5: Stage 3 (`execute`) — pre-flight checks, atomic verified copies,
+- [x] Phase 5: Stage 3 (`execute`) — pre-flight checks, atomic verified copies,
   and `.m3u8` generation
 - [ ] Phase 6: End-to-end integration hardening and documentation sync
 

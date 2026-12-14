@@ -1,13 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::Path;
 
 use crate::domain::analysis::{AnalysisCatalog, AnalysisErrorKind};
 use crate::domain::audio::{AudioFormat, CoreTagField, QualityTier};
+use crate::domain::execution::{
+    ExecutionEvent, ExecutionItemKind, ExecutionOutcome, ExecutionSummary,
+};
 use crate::domain::ids::{ContentHash, SourceRootId, VideoId};
 use crate::domain::plan::{
     CollisionReason, CopyKind, InferenceSource, InferredSuggestions, MigrationPlan,
 };
 use crate::domain::source::SourceRole;
+use crate::domain::time::Timestamp;
 
 /// Renders a deterministic, human-readable Markdown summary report for Stage 1
 /// (`analysis_report.md`).
@@ -540,6 +545,154 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
     );
 
     out
+}
+
+/// Renders a deterministic, human-readable Markdown summary report for Stage 3
+/// (`execution_report.md`).
+pub fn render_execution_report(
+    generated_at: Timestamp,
+    plan_created_at: Timestamp,
+    target_root: &Path,
+    summary: &ExecutionSummary,
+    events: &[ExecutionEvent],
+) -> String {
+    let mut out = String::new();
+
+    let copied_audio = events
+        .iter()
+        .filter(|e| e.outcome == ExecutionOutcome::Copied && e.kind == ExecutionItemKind::Audio)
+        .count();
+    let copied_art = events
+        .iter()
+        .filter(|e| e.outcome == ExecutionOutcome::Copied && e.kind == ExecutionItemKind::AlbumArt)
+        .count();
+    let mode = if summary.dry_run {
+        "dry-run"
+    } else {
+        "execute"
+    };
+
+    let _ = writeln!(out, "# Stage 3 Execution Report\n");
+    let _ = writeln!(out, "- **Generated At**: `{generated_at}`");
+    let _ = writeln!(out, "- **Plan Timestamp**: `{plan_created_at}`");
+    let _ = writeln!(
+        out,
+        "- **Target Root**: {}",
+        format_md_code_cell(&target_root.display().to_string())
+    );
+    let _ = writeln!(out, "- **Mode**: `{mode}`");
+    let _ = writeln!(
+        out,
+        "- **Files Copied & Verified**: `{}` (`{copied_audio}` audio, `{copied_art}` album art)",
+        summary.copied_count
+    );
+    let _ = writeln!(
+        out,
+        "- **Total Bytes Copied**: {}",
+        format_bytes(summary.total_bytes_copied)
+    );
+    let _ = writeln!(
+        out,
+        "- **Skipped (Already Verified)**: `{}`",
+        summary.skipped_already_present_count
+    );
+    let _ = writeln!(
+        out,
+        "- **Playlists Written**: `{}`",
+        summary.playlists_written_count
+    );
+    let _ = writeln!(out, "- **Failed Operations**: `{}`\n", summary.failed_count);
+
+    // 1. Failed Operations
+    let _ = writeln!(out, "## Failed Operations\n");
+    let failed: Vec<&ExecutionEvent> = events
+        .iter()
+        .filter(|e| e.outcome == ExecutionOutcome::Failed)
+        .collect();
+    if failed.is_empty() {
+        let _ = writeln!(out, "None.\n");
+    } else {
+        let _ = writeln!(out, "| Target Path | Kind | Source Path | Error |");
+        let _ = writeln!(out, "| --- | --- | --- | --- |");
+        for ev in failed {
+            let src = ev
+                .source_path
+                .as_ref()
+                .map(|p| format_md_code_cell(&p.display().to_string()))
+                .unwrap_or_else(|| "—".to_string());
+            let err_msg = ev.error.as_deref().unwrap_or("unknown error");
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} | {} |",
+                format_md_code_cell(ev.target_rel_path.as_str()),
+                format_execution_kind(ev.kind),
+                src,
+                escape_md_cell(err_msg)
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // 2. Playlists Written
+    let _ = writeln!(out, "## Playlists\n");
+    let playlist_events: Vec<&ExecutionEvent> = events
+        .iter()
+        .filter(|e| e.kind == ExecutionItemKind::Playlist)
+        .collect();
+    if playlist_events.is_empty() {
+        let _ = writeln!(out, "None.\n");
+    } else {
+        let _ = writeln!(out, "| Playlist Path | Bytes Written | Outcome |");
+        let _ = writeln!(out, "| --- | ---: | --- |");
+        for ev in playlist_events {
+            let bytes = ev
+                .bytes_written
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".to_string());
+            let _ = writeln!(
+                out,
+                "| {} | {} | `{}` |",
+                format_md_code_cell(ev.target_rel_path.as_str()),
+                bytes,
+                format_execution_outcome(ev.outcome)
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // 3. Verification Summary
+    let _ = writeln!(out, "## Integrity & Resume Summary\n");
+    let _ = writeln!(out, "- **Verified New Copies**: {}", summary.copied_count);
+    let _ = writeln!(
+        out,
+        "- **Skipped Already-Verified Files**: {}",
+        summary.skipped_already_present_count
+    );
+    let _ = writeln!(
+        out,
+        "- **Playlists Generated**: {}",
+        summary.playlists_written_count
+    );
+    let _ = writeln!(out, "- **Failures**: {}\n", summary.failed_count);
+
+    out
+}
+
+fn format_execution_kind(kind: ExecutionItemKind) -> &'static str {
+    match kind {
+        ExecutionItemKind::Audio => "audio",
+        ExecutionItemKind::AlbumArt => "album_art",
+        ExecutionItemKind::Playlist => "playlist",
+    }
+}
+
+fn format_execution_outcome(outcome: ExecutionOutcome) -> &'static str {
+    match outcome {
+        ExecutionOutcome::Copied => "copied",
+        ExecutionOutcome::SkippedAlreadyPresent => "skipped_already_present",
+        ExecutionOutcome::Written => "written",
+        ExecutionOutcome::Failed => "failed",
+    }
 }
 
 fn render_missing_tag_table(out: &mut String, records: &[&crate::domain::plan::MissingTagRecord]) {
@@ -1295,5 +1448,80 @@ mod tests {
         let md_no_unres = render_plan_report(&plan_no_unres);
         assert!(md_no_unres.contains("| Clean Local | `Playlists/Clean Local.m3u8` |"));
         assert!(!md_no_unres.contains("### Unresolved Playlist Video IDs"));
+    }
+
+    #[test]
+    fn render_execution_report_renders_summary_playlists_and_escaped_failures() {
+        let ts = Timestamp::parse_rfc3339("2026-06-03T12:00:00Z").unwrap();
+        let events = vec![
+            ExecutionEvent {
+                timestamp: ts,
+                kind: ExecutionItemKind::Audio,
+                target_rel_path: RelativePath::new("Band/Album/01 - Song.mp3").unwrap(),
+                source_path: Some(PathBuf::from("/src/song.mp3")),
+                content_hash: Some(ContentHash::from_blake3(blake3::hash(b"song"))),
+                bytes_written: Some(2048),
+                outcome: ExecutionOutcome::Copied,
+                error: None,
+            },
+            ExecutionEvent {
+                timestamp: ts,
+                kind: ExecutionItemKind::AlbumArt,
+                target_rel_path: RelativePath::new("Band/Album/cover.jpg").unwrap(),
+                source_path: Some(PathBuf::from("/src/cover.jpg")),
+                content_hash: Some(ContentHash::from_blake3(blake3::hash(b"art"))),
+                bytes_written: None,
+                outcome: ExecutionOutcome::SkippedAlreadyPresent,
+                error: None,
+            },
+            ExecutionEvent {
+                timestamp: ts,
+                kind: ExecutionItemKind::Playlist,
+                target_rel_path: RelativePath::new("Playlists/Mix.m3u8").unwrap(),
+                source_path: None,
+                content_hash: None,
+                bytes_written: Some(128),
+                outcome: ExecutionOutcome::Written,
+                error: None,
+            },
+            ExecutionEvent {
+                timestamp: ts,
+                kind: ExecutionItemKind::Audio,
+                target_rel_path: RelativePath::new("Band/Album/02 - Bad`Track.mp3").unwrap(),
+                source_path: Some(PathBuf::from("/src/a|b.mp3")),
+                content_hash: None,
+                bytes_written: None,
+                outcome: ExecutionOutcome::Failed,
+                error: Some("disk|io\nfailure".into()),
+            },
+        ];
+        let mut summary = ExecutionSummary::default();
+        for ev in &events {
+            summary.record_event(ev);
+        }
+
+        let md = render_execution_report(ts, ts, Path::new("/dst/unified"), &summary, &events);
+        let expected = [
+            "# Stage 3 Execution Report",
+            "- **Files Copied & Verified**: `1` (`1` audio, `0` album art)",
+            "- **Total Bytes Copied**: 2.00 KiB",
+            "- **Skipped (Already Verified)**: `1`",
+            "- **Playlists Written**: `1`",
+            "- **Failed Operations**: `1`",
+            "## Failed Operations",
+            "``Band/Album/02 - Bad`Track.mp3``",
+            "`/src/a\\|b.mp3`",
+            "disk\\|io failure",
+            "## Playlists",
+            "`Playlists/Mix.m3u8`",
+            "## Integrity & Resume Summary",
+        ];
+        let mut missing = Vec::new();
+        for snippet in expected {
+            if !md.contains(snippet) {
+                missing.push(snippet);
+            }
+        }
+        assert!(missing.is_empty(), "missing {missing:?} in:\n{md}");
     }
 }

@@ -11,6 +11,30 @@ use super::IoError;
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// Validated append-only writer for Stage 3 `execution_log.jsonl`.
+///
+/// Created via [`ArtifactWriter::open_execution_log`], which validates `.jsonl`
+/// extension and containment outside all protected roots once before opening the
+/// file handle so high-volume loops append in O(1) without repeated path resolution.
+#[derive(Debug)]
+pub struct ExecutionLogWriter {
+    path: PathBuf,
+    file: File,
+}
+
+impl ExecutionLogWriter {
+    /// Appends a single [`ExecutionEvent`] JSONL line and flushes it to the OS.
+    pub fn append_event(&mut self, event: &ExecutionEvent) -> Result<(), IoError> {
+        let line = event.to_jsonl_line()?;
+        writeln!(self.file, "{line}")
+            .and_then(|()| self.file.flush())
+            .map_err(|source| IoError::Fs {
+                path: self.path.clone(),
+                source,
+            })
+    }
+}
+
 /// Restricted writer for Stage 1/2/3 non-music artifacts (`analysis.json`,
 /// `plan.json`, `overrides.toml`, `*_report.md`, `execution_log.jsonl`).
 ///
@@ -104,17 +128,13 @@ impl ArtifactWriter {
             })
     }
 
-    /// Appends a single JSONL [`ExecutionEvent`] line to a `.jsonl` log file and flushes it.
-    pub fn append_execution_event(
-        &self,
-        path: &Path,
-        event: &ExecutionEvent,
-    ) -> Result<(), IoError> {
+    /// Validates `path` and opens an append-only [`ExecutionLogWriter`] handle once
+    /// so Stage 3 execution loops can log events without repeated path canonicalization
+    /// or file open/close overhead.
+    pub fn open_execution_log(&self, path: &Path) -> Result<ExecutionLogWriter, IoError> {
         self.validate_destination(path, "jsonl")?;
-        let line = event.to_jsonl_line()?;
         self.ensure_parent_dir(path)?;
-
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
@@ -122,12 +142,19 @@ impl ArtifactWriter {
                 path: path.to_path_buf(),
                 source,
             })?;
-        writeln!(file, "{line}")
-            .and_then(|()| file.flush())
-            .map_err(|source| IoError::Fs {
-                path: path.to_path_buf(),
-                source,
-            })
+        Ok(ExecutionLogWriter {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
+    /// Appends a single JSONL [`ExecutionEvent`] line to a `.jsonl` log file and flushes it.
+    pub fn append_execution_event(
+        &self,
+        path: &Path,
+        event: &ExecutionEvent,
+    ) -> Result<(), IoError> {
+        self.open_execution_log(path)?.append_event(event)
     }
 
     fn validate_destination(&self, path: &Path, expected_ext: &'static str) -> Result<(), IoError> {
@@ -414,7 +441,9 @@ mod tests {
         };
 
         writer.append_execution_event(&log_path, &e1).unwrap();
-        writer.append_execution_event(&log_path, &e2).unwrap();
+        let mut log_writer = writer.open_execution_log(&log_path).unwrap();
+        log_writer.append_event(&e2).unwrap();
+        drop(log_writer);
 
         let contents = std::fs::read_to_string(&log_path).unwrap();
         let lines: Vec<_> = contents.lines().collect();
