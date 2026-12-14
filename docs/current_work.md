@@ -4,8 +4,8 @@
 
 - **Active Phase**: Stage 2 Usability FRs (`FR-01`–`FR-03`), then Phase 5 (Stage
   3: `execute`)
-- **Unit Tests**: `103 passed; 0 failed` (`src/lib.rs`), plus
-  `16 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+- **Unit Tests**: `105 passed; 0 failed` (`src/lib.rs`), plus
+  `17 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`,
   `tests/write_boundary_audit.rs`) via `just test`
 
@@ -36,7 +36,7 @@
 
 ## Active Feature Requests (Stage 2 Usability)
 
-- [ ] **FR-01: Opt-in `--use-takeout-csv` metadata fallback in `plan`** — Add a
+- [x] **FR-01: Opt-in `--use-takeout-csv` metadata fallback in `plan`** — Add a
   `--use-takeout-csv` flag to `music_organizer plan` that fills *missing*
   embedded tags (`artist`, `album`, `title`) from exact `TakeoutCsv` companion
   matches (`music uploads metadata.csv` / `music library songs.csv`). Precedence

@@ -319,8 +319,10 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
     );
     let _ = writeln!(
         out,
-        "- **Missing-Tag Audio Files**: `{}` (`{}` routed to unsorted)",
-        plan.summary.missing_tag_count, plan.summary.unsorted_count
+        "- **Missing-Tag Audio Files**: `{}` (`{}` routed to unsorted, `{}` placed via Takeout CSV)",
+        plan.summary.missing_tag_count,
+        plan.summary.unsorted_count,
+        plan.summary.csv_assisted_count
     );
     let _ = writeln!(
         out,
@@ -418,8 +420,12 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
             let suggestion_str = format_inferred_suggestions(&rec.inferred_suggestions);
             let placement = if rec.routed_to_unsorted {
                 "unsorted"
+            } else if rec.override_applied && rec.csv_assisted {
+                "overridden + csv"
             } else if rec.override_applied {
                 "overridden"
+            } else if rec.csv_assisted {
+                "placed (csv)"
             } else {
                 "placed"
             };
@@ -1009,7 +1015,31 @@ mod tests {
             planned_target_rel: RelativePath::new("_Unsorted/untagged`track.mp3").unwrap(),
             routed_to_unsorted: true,
             override_applied: false,
+            csv_assisted: false,
         });
+        plan.missing_tag_records.push(MissingTagRecord {
+            source_path: PathBuf::from("/src/csv_placed.mp3"),
+            content_hash: h1,
+            missing_fields: vec![CoreTagField::Artist, CoreTagField::Album],
+            existing_tags: AudioTags::default(),
+            inferred_suggestions: InferredSuggestions::default(),
+            planned_target_rel: RelativePath::new("Band/Album/CSV Placed.mp3").unwrap(),
+            routed_to_unsorted: false,
+            override_applied: false,
+            csv_assisted: true,
+        });
+        plan.missing_tag_records.push(MissingTagRecord {
+            source_path: PathBuf::from("/src/hybrid.mp3"),
+            content_hash: h1,
+            missing_fields: vec![CoreTagField::Artist, CoreTagField::Album],
+            existing_tags: AudioTags::default(),
+            inferred_suggestions: InferredSuggestions::default(),
+            planned_target_rel: RelativePath::new("Band/Manual/Hybrid.mp3").unwrap(),
+            routed_to_unsorted: false,
+            override_applied: true,
+            csv_assisted: true,
+        });
+        plan.summary.csv_assisted_count = 2;
         plan.playlists.push(PlannedPlaylist {
             playlist_name: "Mix|1".to_string(),
             target_rel_path: RelativePath::new("Playlists/Mix_1.m3u8").unwrap(),
@@ -1042,6 +1072,9 @@ mod tests {
             "/src/a\\|b.flac",
             "`OST\\|Vol 1`",
             "Inferred\\|Band (csv)",
+            "`2` placed via Takeout CSV",
+            "| placed (csv) |",
+            "| overridden + csv |",
             "### Ambiguous Playlist Matches",
             "`vidAmb`",
             "`Band/A/01 - Dup.mp3`",

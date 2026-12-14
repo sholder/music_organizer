@@ -502,3 +502,124 @@ fn stage2_plan_rejects_target_inside_source_and_invalid_overrides() {
         .unwrap();
     assert_eq!(mismatch_out.status.code(), Some(2));
 }
+
+#[test]
+fn stage2_plan_use_takeout_csv_flag_places_tagless_uploads_and_matches_playlists() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let takeout = tmp.path().join("Takeout");
+    let uploads = takeout.join("YouTube and YouTube Music/music (library and uploads)");
+    let playlists = takeout.join("YouTube and YouTube Music/playlists");
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::create_dir_all(&playlists).unwrap();
+
+    // Tagless Takeout MP3 whose metadata lives in companion CSVs
+    std::fs::write(
+        uploads.join("A Lot Of Nothing_ IX.mp3"),
+        make_valid_mp3_bytes(40),
+    )
+    .unwrap();
+    std::fs::write(
+        uploads.join("music uploads metadata.csv"),
+        "Song Title,Album Title,Artist Name 1,Artist Name 2,Duration\n\
+         A Lot Of Nothing: IX,In Keeping Secrets Of Silent Earth: 3,Coheed & Cambria,,1.04s\n",
+    )
+    .unwrap();
+    std::fs::write(
+        uploads.join("music library songs.csv"),
+        "Video ID,Song Title,Album Title,Artist Name 1\n\
+         vid_coheed9,A Lot Of Nothing: IX,In Keeping Secrets Of Silent Earth: 3,Coheed & Cambria\n",
+    )
+    .unwrap();
+    std::fs::write(
+        playlists.join("Prog.csv"),
+        "Video ID,Playlist Video Creation Timestamp\n\
+         vid_coheed9,2020-07-22T01:17:12+00:00\n",
+    )
+    .unwrap();
+
+    let before = snapshot_tree(&takeout);
+    let analysis_json = tmp.path().join("analysis.json");
+    let analysis_md = tmp.path().join("analysis.md");
+    assert!(
+        bin()
+            .arg("analyze")
+            .arg("--takeout")
+            .arg(&takeout)
+            .arg("--output")
+            .arg(&analysis_json)
+            .arg("--report")
+            .arg(&analysis_md)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Without --use-takeout-csv: routed to _Unsorted and playlist entry unmatched
+    let plan_off_json = tmp.path().join("plan_off.json");
+    let plan_off_md = tmp.path().join("plan_off.md");
+    let target_root = tmp.path().join("Unified");
+    assert!(
+        bin()
+            .arg("plan")
+            .arg("--analysis")
+            .arg(&analysis_json)
+            .arg("--target-root")
+            .arg(&target_root)
+            .arg("--output")
+            .arg(&plan_off_json)
+            .arg("--report")
+            .arg(&plan_off_md)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let plan_off =
+        MigrationPlan::from_json_str(&std::fs::read_to_string(&plan_off_json).unwrap()).unwrap();
+    assert_eq!(plan_off.summary.unsorted_count, 1);
+    assert_eq!(plan_off.summary.csv_assisted_count, 0);
+    assert_eq!(plan_off.playlists[0].matched_entries.len(), 0);
+
+    // With --use-takeout-csv: placed into <Artist>/<Album>/ and playlist matches Strict
+    let plan_on_json = tmp.path().join("plan_on.json");
+    let plan_on_md = tmp.path().join("plan_on.md");
+    assert!(
+        bin()
+            .arg("plan")
+            .arg("--analysis")
+            .arg(&analysis_json)
+            .arg("--target-root")
+            .arg(&target_root)
+            .arg("--use-takeout-csv")
+            .arg("--output")
+            .arg(&plan_on_json)
+            .arg("--report")
+            .arg(&plan_on_md)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let plan_on =
+        MigrationPlan::from_json_str(&std::fs::read_to_string(&plan_on_json).unwrap()).unwrap();
+    assert_eq!(plan_on.summary.unsorted_count, 0);
+    assert_eq!(plan_on.summary.csv_assisted_count, 1);
+    assert_eq!(
+        plan_on.copy_operations[0].target_rel_path.as_str(),
+        "Coheed & Cambria/In Keeping Secrets Of Silent Earth_ 3/A Lot Of Nothing_ IX.mp3"
+    );
+    assert_eq!(plan_on.playlists[0].matched_entries.len(), 1);
+    assert_eq!(
+        plan_on.playlists[0].matched_entries[0].match_kind,
+        PlaylistMatchKind::Strict
+    );
+
+    let report_on = std::fs::read_to_string(&plan_on_md).unwrap();
+    assert!(report_on.contains("`1` placed via Takeout CSV"));
+    assert!(report_on.contains("| placed (csv) |"));
+
+    // Source tree remained completely untouched and target root was never created
+    assert_eq!(snapshot_tree(&takeout), before);
+    assert!(!target_root.exists());
+}

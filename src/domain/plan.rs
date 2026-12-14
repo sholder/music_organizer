@@ -116,6 +116,11 @@ pub struct MissingTagRecord {
     pub routed_to_unsorted: bool,
     #[serde(default)]
     pub override_applied: bool,
+    /// True when at least one missing field in `effective_tags` was filled from a
+    /// `CompanionCsv` match via `--use-takeout-csv` (including tracks that still
+    /// routed to unsorted or later lost a collision).
+    #[serde(default)]
+    pub csv_assisted: bool,
 }
 
 /// Advisory emitted when an existing `<Album>/` folder splits across multiple artists.
@@ -191,6 +196,11 @@ pub struct PlanSummary {
     pub collision_count: u64,
     pub missing_tag_count: u64,
     pub unsorted_count: u64,
+    /// Count of surviving non-unsorted audio placements (including `overridden + csv`
+    /// hybrids, excluding collision losers and unsorted files) where `--use-takeout-csv`
+    /// supplied at least one surviving tag field.
+    #[serde(default)]
+    pub csv_assisted_count: u64,
     pub playlists_planned: u64,
     pub playlist_entries_matched: u64,
     pub playlist_entries_unmatched: u64,
@@ -289,6 +299,39 @@ mod tests {
         let json = plan.to_json_pretty().expect("serialize plan");
         let parsed = MigrationPlan::from_json_str(&json).expect("deserialize plan");
         assert_eq!(parsed, plan);
+    }
+
+    #[test]
+    fn migration_plan_deserializes_legacy_v1_json_without_csv_assisted_fields() {
+        let created_at = Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap();
+        let mut plan = MigrationPlan::new(created_at, created_at, PathBuf::from("unified"));
+        plan.missing_tag_records.push(MissingTagRecord {
+            source_path: PathBuf::from("takeout/untagged.mp3"),
+            content_hash: ContentHash::from_blake3(blake3::hash(b"legacy")),
+            missing_fields: vec![CoreTagField::Artist],
+            existing_tags: AudioTags::default(),
+            inferred_suggestions: InferredSuggestions::default(),
+            planned_target_rel: RelativePath::new("_Unsorted/untagged.mp3").unwrap(),
+            routed_to_unsorted: true,
+            override_applied: false,
+            csv_assisted: false,
+        });
+
+        // Strip FR-01 optional fields to simulate a pre-FR-01 schema v1 plan.json
+        let mut value = serde_json::to_value(&plan).expect("to value");
+        value["summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("csv_assisted_count");
+        value["missing_tag_records"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("csv_assisted");
+        let legacy_json = serde_json::to_string_pretty(&value).expect("serialize legacy");
+
+        let parsed = MigrationPlan::from_json_str(&legacy_json).expect("parse legacy v1 plan");
+        assert_eq!(parsed.summary.csv_assisted_count, 0);
+        assert!(!parsed.missing_tag_records[0].csv_assisted);
     }
 
     #[test]

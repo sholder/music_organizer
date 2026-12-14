@@ -90,6 +90,10 @@ pub struct PlanArgs {
     )]
     pub unsorted_dir: String,
 
+    /// Fill missing embedded tags (`artist`, `album`, `title`) from exact Takeout companion CSV matches.
+    #[arg(long = "use-takeout-csv", default_value_t = false)]
+    pub use_takeout_csv: bool,
+
     /// Optional path to generate a commented starter `overrides.toml` (refuses to overwrite).
     #[arg(long = "init-overrides", value_name = "FILE")]
     pub init_overrides: Option<PathBuf>,
@@ -297,8 +301,25 @@ mod tests {
         assert_eq!(args.overrides, Some(PathBuf::from("overrides.toml")));
         assert_eq!(args.init_overrides, Some(PathBuf::from("starter.toml")));
         assert_eq!(args.unsorted_dir, "_Unsorted");
+        assert!(!args.use_takeout_csv);
         assert_eq!(args.output, PathBuf::from("plan.json"));
         assert_eq!(args.report, PathBuf::from("plan_report.md"));
+
+        let cli_csv = Cli::try_parse_from([
+            "music_organizer",
+            "plan",
+            "--analysis",
+            "analysis.json",
+            "--target-root",
+            "Unified",
+            "--use-takeout-csv",
+        ])
+        .expect("parse plan with --use-takeout-csv");
+        let ValidatedCommand::Plan(args_csv) = cli_csv.into_validated().expect("validate plan")
+        else {
+            panic!("expected Plan variant");
+        };
+        assert!(args_csv.use_takeout_csv);
     }
 
     #[test]
@@ -419,6 +440,7 @@ mod tests {
                 target_root: PathBuf::new(),
                 overrides: None,
                 unsorted_dir: "_Unsorted".to_string(),
+                use_takeout_csv: false,
                 init_overrides: None,
                 output: PathBuf::from("plan.json"),
                 report: PathBuf::from("plan_report.md"),

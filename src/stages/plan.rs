@@ -16,8 +16,8 @@ use crate::domain::overrides::{
 };
 use crate::domain::plan::{
     AlreadyPresentRecord, CollisionCandidate, CollisionReason, CollisionRecord, CopyKind,
-    CopyOperation, InferredSuggestions, MigrationPlan, MissingTagRecord, PlanSummary,
-    SkippedDuplicate, SplitCompilationAdvisory,
+    CopyOperation, InferenceSource, InferredSuggestions, MigrationPlan, MissingTagRecord,
+    PlanSummary, SkippedDuplicate, SplitCompilationAdvisory,
 };
 use crate::domain::source::{AudioFileRecord, SourceRole, SourceRoot};
 use crate::domain::time::Timestamp;
@@ -115,6 +115,7 @@ struct DeduplicatedAudio<'a> {
     already_in_target: bool,
     effective_tags: AudioTags,
     override_applied: bool,
+    csv_applied: bool,
     embedded_missing: Vec<CoreTagField>,
     inferred_suggestions: InferredSuggestions,
     routed_to_unsorted: bool,
@@ -125,17 +126,30 @@ struct DeduplicatedAudio<'a> {
     target_ext: String,
 }
 
+/// Configuration options for [`build_migration_plan`].
+#[derive(Debug, Clone)]
+pub struct PlanOptions {
+    pub target_root: PathBuf,
+    pub unsorted_dir: String,
+    pub use_takeout_csv: bool,
+    pub created_at: Timestamp,
+}
+
 /// Pure deterministic Stage 2 planner computing a [`MigrationPlan`] from an
 /// [`AnalysisCatalog`] and optional [`OverridesConfig`].
 pub fn build_migration_plan(
     catalog: &AnalysisCatalog,
     overrides: &OverridesConfig,
-    target_root: PathBuf,
-    unsorted_dir: &str,
-    created_at: Timestamp,
+    options: PlanOptions,
 ) -> Result<MigrationPlan, PlanError> {
+    let PlanOptions {
+        target_root,
+        unsorted_dir,
+        use_takeout_csv,
+        created_at,
+    } = options;
     overrides.validate()?;
-    let sanitized_unsorted_dir = validate_unsorted_dir(unsorted_dir)?;
+    let sanitized_unsorted_dir = validate_unsorted_dir(&unsorted_dir)?;
     let unsorted_dir_folded = CaseFoldedPath::from_str_segment(&sanitized_unsorted_dir);
     let playlists_dir_folded = CaseFoldedPath::from_str_segment("Playlists");
 
@@ -206,6 +220,9 @@ pub fn build_migration_plan(
             ))
         });
 
+        let has_takeout_source = group
+            .iter()
+            .any(|(_, r, _)| *r == SourceRole::TakeoutExport);
         let (canonical, role, source_path) = group.remove(0);
         let duplicate_sources: Vec<PathBuf> = group.into_iter().map(|(_, _, p)| p).collect();
         let is_in_target = role == SourceRole::ExistingUnifiedTarget;
@@ -245,6 +262,7 @@ pub fn build_migration_plan(
                 already_in_target: true,
                 effective_tags: canonical.tags.clone(),
                 override_applied: false,
+                csv_applied: false,
                 embedded_missing: Vec::new(),
                 inferred_suggestions: InferredSuggestions::default(),
                 routed_to_unsorted: is_under_unsorted,
@@ -258,13 +276,18 @@ pub fn build_migration_plan(
         }
 
         let ovr = metadata_overrides.get(&content_hash).copied();
-        let effective_tags = apply_metadata_override(&canonical.tags, ovr);
         let embedded_missing = canonical.tags.missing_core_fields();
         let inferred_suggestions = if embedded_missing.is_empty() {
             InferredSuggestions::default()
         } else {
             inference::infer_suggestions(canonical, role, &csv_index)
         };
+        let (effective_tags, csv_applied) = resolve_effective_tags(
+            &canonical.tags,
+            &inferred_suggestions,
+            use_takeout_csv && has_takeout_source,
+            ovr,
+        );
 
         let artist_opt = effective_tags.effective_artist();
         let album_opt = non_empty(effective_tags.album.as_deref());
@@ -303,6 +326,7 @@ pub fn build_migration_plan(
             already_in_target: false,
             effective_tags,
             override_applied: ovr.is_some(),
+            csv_applied,
             embedded_missing,
             inferred_suggestions,
             routed_to_unsorted,
@@ -601,6 +625,7 @@ pub fn build_migration_plan(
         BTreeSet<RelativePath>,
     > = BTreeMap::new();
     let mut unsorted_surviving_count: u64 = 0;
+    let mut csv_assisted_surviving_count: u64 = 0;
 
     for (idx, item) in items.iter().enumerate() {
         let final_rel = final_paths_by_idx.get(&idx);
@@ -645,12 +670,15 @@ pub fn build_migration_plan(
                 planned_target_rel: effective_rel.clone(),
                 routed_to_unsorted: item.routed_to_unsorted,
                 override_applied: item.override_applied,
+                csv_assisted: item.csv_applied,
             });
         }
 
         if let Some(allocated_rel) = final_rel {
             if item.routed_to_unsorted {
                 unsorted_surviving_count += 1;
+            } else if item.csv_applied {
+                csv_assisted_surviving_count += 1;
             }
             copy_operations.push(CopyOperation {
                 kind: CopyKind::Audio,
@@ -765,6 +793,7 @@ pub fn build_migration_plan(
         collision_count: collisions.len() as u64,
         missing_tag_count: missing_tag_records.len() as u64,
         unsorted_count: unsorted_surviving_count,
+        csv_assisted_count: csv_assisted_surviving_count,
         playlists_planned: playlists.len() as u64,
         playlist_entries_matched: playlists
             .iter()
@@ -1092,9 +1121,12 @@ pub fn run_plan(args: &PlanArgs) -> Result<MigrationPlan, PlanError> {
     let plan = build_migration_plan(
         &catalog,
         &overrides,
-        resolved_target_root,
-        &args.unsorted_dir,
-        Timestamp::now(),
+        PlanOptions {
+            target_root: resolved_target_root,
+            unsorted_dir: args.unsorted_dir.clone(),
+            use_takeout_csv: args.use_takeout_csv,
+            created_at: Timestamp::now(),
+        },
     )?;
 
     let report_md = report::render_plan_report(&plan);
@@ -1216,8 +1248,21 @@ impl UnionFind {
     }
 }
 
-fn apply_metadata_override(tags: &AudioTags, ovr: Option<&MetadataOverride>) -> AudioTags {
-    let mut effective = tags.clone();
+/// Resolves effective tags in strict precedence order:
+/// `overrides.toml` > embedded audio tags > `CompanionCsv` fallback (when `use_takeout_csv` is enabled).
+///
+/// Applies `overrides.toml` on top of `embedded` first, then fills only still-missing fields
+/// from `CompanionCsv` so `ovr.album_artist` behaves symmetrically with `embedded.album_artist`.
+/// Returns `(effective_tags, csv_applied)` where `csv_applied` is `true` iff at least one
+/// field was filled from `CompanionCsv`.
+fn resolve_effective_tags(
+    embedded: &AudioTags,
+    inferred: &InferredSuggestions,
+    use_takeout_csv: bool,
+    ovr: Option<&MetadataOverride>,
+) -> (AudioTags, bool) {
+    let mut effective = embedded.clone();
+
     if let Some(ovr) = ovr {
         if let Some(v) = non_empty(ovr.album_artist.as_deref()) {
             effective.album_artist = Some(v.to_string());
@@ -1241,7 +1286,36 @@ fn apply_metadata_override(tags: &AudioTags, ovr: Option<&MetadataOverride>) -> 
             effective.is_compilation = v;
         }
     }
-    effective
+
+    let mut csv_applied = false;
+    if use_takeout_csv {
+        if !effective.has_embedded_artist()
+            && let Some(ref field) = inferred.artist
+            && field.source == InferenceSource::CompanionCsv
+            && let Some(val) = non_empty(Some(field.value.as_str()))
+        {
+            effective.artist = Some(val.to_string());
+            csv_applied = true;
+        }
+        if non_empty(effective.album.as_deref()).is_none()
+            && let Some(ref field) = inferred.album
+            && field.source == InferenceSource::CompanionCsv
+            && let Some(val) = non_empty(Some(field.value.as_str()))
+        {
+            effective.album = Some(val.to_string());
+            csv_applied = true;
+        }
+        if non_empty(effective.title.as_deref()).is_none()
+            && let Some(ref field) = inferred.title
+            && field.source == InferenceSource::CompanionCsv
+            && let Some(val) = non_empty(Some(field.value.as_str()))
+        {
+            effective.title = Some(val.to_string());
+            csv_applied = true;
+        }
+    }
+
+    (effective, csv_applied)
 }
 
 fn format_track_stem(
@@ -1560,6 +1634,15 @@ mod tests {
         }
     }
 
+    fn default_test_options() -> PlanOptions {
+        PlanOptions {
+            target_root: PathBuf::from("/dst/unified"),
+            unsorted_dir: "_Unsorted".to_string(),
+            use_takeout_csv: false,
+            created_at: Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap(),
+        }
+    }
+
     #[test]
     fn build_migration_plan_deduplicates_exact_hashes_and_skips_already_in_target() {
         let mut catalog = base_catalog();
@@ -1615,9 +1698,7 @@ mod tests {
         let plan = build_migration_plan(
             &catalog,
             &OverridesConfig::default(),
-            PathBuf::from("/dst/unified"),
-            "_Unsorted",
-            Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap(),
+            default_test_options(),
         )
         .expect("build plan");
 
@@ -1675,9 +1756,10 @@ mod tests {
         let plan_default = build_migration_plan(
             &catalog,
             &OverridesConfig::default(),
-            PathBuf::from("/dst/unified"),
-            "_Unsorted",
-            ts,
+            PlanOptions {
+                created_at: ts,
+                ..default_test_options()
+            },
         )
         .expect("default plan");
         assert_eq!(plan_default.collisions.len(), 1);
@@ -1700,9 +1782,10 @@ mod tests {
         let plan_select = build_migration_plan(
             &catalog,
             &ovr_select,
-            PathBuf::from("/dst/unified"),
-            "_Unsorted",
-            ts,
+            PlanOptions {
+                created_at: ts,
+                ..default_test_options()
+            },
         )
         .expect("select_winner plan");
         assert!(plan_select.collisions[0].overridden);
@@ -1719,9 +1802,10 @@ mod tests {
         let plan_keep = build_migration_plan(
             &catalog,
             &ovr_keep,
-            PathBuf::from("/dst/unified"),
-            "_Unsorted",
-            ts,
+            PlanOptions {
+                created_at: ts,
+                ..default_test_options()
+            },
         )
         .expect("keep_both plan");
         assert!(plan_keep.collisions[0].keep_both);
@@ -1880,14 +1964,8 @@ mod tests {
             ..OverridesConfig::default()
         };
 
-        let plan = build_migration_plan(
-            &catalog,
-            &overrides,
-            PathBuf::from("/dst/unified"),
-            "_Unsorted",
-            Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap(),
-        )
-        .expect("build plan");
+        let plan =
+            build_migration_plan(&catalog, &overrides, default_test_options()).expect("build plan");
 
         let targets: Vec<&str> = plan
             .copy_operations
@@ -2022,14 +2100,8 @@ mod tests {
             ..OverridesConfig::default()
         };
 
-        let plan = build_migration_plan(
-            &catalog,
-            &overrides,
-            PathBuf::from("/dst/unified"),
-            "_Unsorted",
-            Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap(),
-        )
-        .expect("plan with keep_both succeeds");
+        let plan = build_migration_plan(&catalog, &overrides, default_test_options())
+            .expect("plan with keep_both succeeds");
 
         // All copy_operations must have strictly unique case-folded target paths
         let folded_targets: BTreeSet<CaseFoldedPath> = plan
@@ -2130,9 +2202,7 @@ mod tests {
         let plan = build_migration_plan(
             &catalog,
             &OverridesConfig::default(),
-            PathBuf::from("/dst/unified"),
-            "_Unsorted",
-            Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap(),
+            default_test_options(),
         )
         .expect("build plan");
 
@@ -2179,14 +2249,395 @@ mod tests {
                     build_migration_plan(
                         &catalog,
                         &OverridesConfig::default(),
-                        PathBuf::from("/dst/unified"),
-                        bad,
-                        Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap(),
+                        PlanOptions {
+                            unsorted_dir: bad.to_string(),
+                            ..default_test_options()
+                        },
                     ),
                     Err(PlanError::InvalidUnsortedDir { .. })
                 ),
                 "expected InvalidUnsortedDir for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn use_takeout_csv_applies_companion_fallback_respects_precedence_and_boosts_playlists() {
+        let mut catalog = base_catalog();
+
+        // 1. Tagless upload whose artist/album/title exist in Takeout CSV
+        let csv_only = make_audio(
+            "takeout-1",
+            "uploads/A Lot Of Nothing_ IX.mp3",
+            "coheed-bytes",
+            AudioFormat::Mp3,
+            Some(256),
+            AudioTags::default(),
+        );
+        let csv_only_hash = csv_only.content_hash;
+        catalog.audio_files.push(csv_only);
+
+        // 2. Partial embedded tags: embedded artist must win over distinct CSV primary artist;
+        //    CSV fills only missing album
+        let partial = make_audio(
+            "takeout-1",
+            "uploads/Partial Song.mp3",
+            "partial-bytes",
+            AudioFormat::Mp3,
+            Some(256),
+            AudioTags {
+                artist: Some("Embedded & Artist".into()),
+                title: Some("Partial Song".into()),
+                ..AudioTags::default()
+            },
+        );
+        let partial_hash = partial.content_hash;
+        catalog.audio_files.push(partial);
+
+        // 3. Overrides precedence: overrides.toml setting album_artist/album/title (omitting artist)
+        //    must beat CSV without leaking CSV artist or inflating csv_assisted
+        let overridden = make_audio(
+            "takeout-1",
+            "uploads/Override Me.mp3",
+            "override-bytes",
+            AudioFormat::Mp3,
+            Some(256),
+            AudioTags::default(),
+        );
+        let overridden_hash = overridden.content_hash;
+        catalog.audio_files.push(overridden);
+
+        // 4. Filename-guessed artist with CSV album/title only: must NOT apply FilenamePattern artist
+        let filename_guess = make_audio(
+            "takeout-1",
+            "uploads/(Black_Sheep) - This Or That.MP3.mp3",
+            "blacksheep-bytes",
+            AudioFormat::Mp3,
+            Some(192),
+            AudioTags::default(),
+        );
+        let filename_guess_hash = filename_guess.content_hash;
+        catalog.audio_files.push(filename_guess);
+
+        // 5. Partial override + CSV: override sets album only, CSV supplies artist & title
+        let hybrid = make_audio(
+            "takeout-1",
+            "uploads/Hybrid Song.mp3",
+            "hybrid-bytes",
+            AudioFormat::Mp3,
+            Some(256),
+            AudioTags::default(),
+        );
+        let hybrid_hash = hybrid.content_hash;
+        catalog.audio_files.push(hybrid);
+
+        // 6. Higher-quality tagged FLAC colliding with loser_csv must NOT inflate csv_assisted_count
+        let loser_csv = make_audio(
+            "takeout-1",
+            "uploads/Lose Collision.mp3",
+            "loser-csv-bytes",
+            AudioFormat::Mp3,
+            Some(128),
+            AudioTags::default(),
+        );
+        catalog.audio_files.push(loser_csv);
+        let winner_flac = make_audio(
+            "existing-1",
+            "Loser Album/Lose Collision.flac",
+            "winner-flac-bytes",
+            AudioFormat::Flac,
+            Some(950),
+            AudioTags {
+                artist: Some("Loser Band".into()),
+                album: Some("Loser Album".into()),
+                title: Some("Lose Collision".into()),
+                ..AudioTags::default()
+            },
+        );
+        catalog.audio_files.push(winner_flac);
+
+        // 7. ExistingLibrary-only track with ParentFolder suggestion + matching streaming CSV title:
+        //    must NOT apply ParentFolder or CompanionCsv auto-placement
+        let existing_only = make_audio(
+            "existing-1",
+            "Folder Artist - Folder Album/Intro.mp3",
+            "existing-only-bytes",
+            AudioFormat::Mp3,
+            Some(256),
+            AudioTags::default(),
+        );
+        let existing_only_hash = existing_only.content_hash;
+        catalog.audio_files.push(existing_only);
+
+        // 8. Exact duplicate present in both ExistingLibrary and TakeoutExport:
+        //    ExistingLibrary wins canonical copy, AND Takeout CSV fallback still applies!
+        let shared_dup_existing = make_audio(
+            "existing-1",
+            "Shared Folder/Shared Track.mp3",
+            "shared-dup-bytes",
+            AudioFormat::Mp3,
+            Some(256),
+            AudioTags::default(),
+        );
+        let shared_dup_takeout = make_audio(
+            "takeout-1",
+            "uploads/Shared Track.mp3",
+            "shared-dup-bytes",
+            AudioFormat::Mp3,
+            Some(256),
+            AudioTags::default(),
+        );
+        let shared_dup_hash = shared_dup_existing.content_hash;
+        catalog.audio_files.push(shared_dup_existing);
+        catalog.audio_files.push(shared_dup_takeout);
+
+        // 9. Compilation with embedded is_compilation = true and missing artist/album:
+        //    CSV fills artist & album, effective_artist stays "Various Artists"
+        let comp_track = make_audio(
+            "takeout-1",
+            "uploads/Comp Track.mp3",
+            "comp-track-bytes",
+            AudioFormat::Mp3,
+            Some(256),
+            AudioTags {
+                is_compilation: true,
+                title: Some("Comp Track".into()),
+                ..AudioTags::default()
+            },
+        );
+        let comp_track_hash = comp_track.content_hash;
+        catalog.audio_files.push(comp_track);
+
+        catalog.takeout_metadata = vec![
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music library songs.csv").unwrap(),
+                video_id: Some(VideoId::new("vidCoheed").unwrap()),
+                title: Some("A Lot Of Nothing: IX".into()),
+                album: Some("In Keeping Secrets Of Silent Earth: 3".into()),
+                artists: vec!["Coheed & Cambria".into()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Partial Song".into()),
+                album: Some("CSV Album".into()),
+                // Distinct primary artist + normalized secondary artist matching embedded hint
+                artists: vec!["Other Primary".into(), "Embedded and Artist".into()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music uploads metadata.csv").unwrap(),
+                video_id: Some(VideoId::new("vidOverride").unwrap()),
+                title: Some("Override Me".into()),
+                album: Some("CSV Override Album".into()),
+                artists: vec!["CSV Override Artist".into()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("(Black_Sheep) - This Or That.MP3".into()),
+                album: Some("Dracula Dossier".into()),
+                artists: Vec::new(),
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Hybrid Song".into()),
+                album: Some("CSV Hybrid Album".into()),
+                artists: vec!["CSV Hybrid Artist".into()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Lose Collision".into()),
+                album: Some("Loser Album".into()),
+                artists: vec!["Loser Band".into()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music library songs.csv").unwrap(),
+                video_id: None,
+                title: Some("Intro".into()),
+                album: Some("Unrelated Streaming Album".into()),
+                artists: vec!["Unrelated Streaming Artist".into()],
+                duration: None,
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Shared Track".into()),
+                album: Some("Shared Album".into()),
+                artists: vec!["Shared Artist".into()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("uploads/music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Comp Track".into()),
+                album: Some("OST Compilation".into()),
+                artists: vec!["Guest Singer".into()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+        ];
+
+        catalog.playlists.push(PlaylistRecord {
+            root_id: SourceRootId::new("takeout-1").unwrap(),
+            rel_path: RelativePath::new("playlists/Prog.csv").unwrap(),
+            playlist_name: "Prog".into(),
+            entries: vec![
+                PlaylistEntry {
+                    video_id: VideoId::new("vidCoheed").unwrap(),
+                    added_at: None,
+                },
+                PlaylistEntry {
+                    video_id: VideoId::new("vidOverride").unwrap(),
+                    added_at: None,
+                },
+            ],
+        });
+
+        let overrides = OverridesConfig {
+            metadata_overrides: vec![
+                MetadataOverride {
+                    content_hash: overridden_hash,
+                    album_artist: Some("Manual Album Artist".into()),
+                    artist: None,
+                    album: Some("Manual Album".into()),
+                    title: Some("Manual Title".into()),
+                    track_number: None,
+                    disc_number: None,
+                    is_compilation: None,
+                },
+                MetadataOverride {
+                    content_hash: hybrid_hash,
+                    album_artist: None,
+                    artist: None,
+                    album: Some("Manual Hybrid Album".into()),
+                    title: None,
+                    track_number: None,
+                    disc_number: None,
+                    is_compilation: None,
+                },
+            ],
+            ..OverridesConfig::default()
+        };
+
+        // Default (use_takeout_csv = false): 8 tracks remain unsorted; playlist entries unmatched
+        let plan_off = build_migration_plan(&catalog, &overrides, default_test_options())
+            .expect("plan without csv fallback");
+        assert_eq!(plan_off.summary.csv_assisted_count, 0);
+        assert_eq!(plan_off.summary.unsorted_count, 8);
+        assert_eq!(plan_off.playlists[0].matched_entries.len(), 0);
+        assert_eq!(plan_off.playlists[0].unmatched_entries.len(), 2);
+
+        // Opt-in (use_takeout_csv = true):
+        let plan_on = build_migration_plan(
+            &catalog,
+            &overrides,
+            PlanOptions {
+                use_takeout_csv: true,
+                ..default_test_options()
+            },
+        )
+        .expect("plan with csv fallback");
+
+        let target_for = |hash: ContentHash| -> &str {
+            plan_on
+                .copy_operations
+                .iter()
+                .find(|op| op.source_hash == hash)
+                .expect("copy op")
+                .target_rel_path
+                .as_str()
+        };
+
+        // 1. Tagless upload placed via CSV
+        assert_eq!(
+            target_for(csv_only_hash),
+            "Coheed & Cambria/In Keeping Secrets Of Silent Earth_ 3/A Lot Of Nothing_ IX.mp3"
+        );
+        // 2. Embedded artist preserved (NOT overwritten by "Other Primary"), CSV album applied
+        assert_eq!(
+            target_for(partial_hash),
+            "Embedded & Artist/CSV Album/Partial Song.mp3"
+        );
+        // 3. overrides.toml album_artist/album/title beats CSV without leaking CSV artist
+        assert_eq!(
+            target_for(overridden_hash),
+            "Manual Album Artist/Manual Album/Manual Title.mp3"
+        );
+        // 4. Filename-guessed artist NOT auto-applied -> stays in _Unsorted
+        assert_eq!(
+            target_for(filename_guess_hash),
+            "_Unsorted/(Black_Sheep) - This Or That.MP3.mp3"
+        );
+        // 5. Partial override + CSV combines override album with CSV artist/title
+        assert_eq!(
+            target_for(hybrid_hash),
+            "CSV Hybrid Artist/Manual Hybrid Album/Hybrid Song.mp3"
+        );
+        // 7. ExistingLibrary-only file does NOT auto-apply ParentFolder or streaming CSV
+        assert_eq!(
+            target_for(existing_only_hash),
+            "_Unsorted/Folder Artist - Folder Album/Intro.mp3"
+        );
+        // 8. Shared ExistingLibrary + TakeoutExport duplicate IS eligible for Takeout CSV fallback
+        assert_eq!(
+            target_for(shared_dup_hash),
+            "Shared Artist/Shared Album/Shared Track.mp3"
+        );
+        // 9. Compilation keeps "Various Artists" folder and gets CSV album
+        assert_eq!(
+            target_for(comp_track_hash),
+            "Various Artists/OST Compilation/Comp Track.mp3"
+        );
+
+        // Summary counts: 5 surviving CSV-assisted placements
+        // (csv_only + partial + hybrid + shared_dup + comp_track;
+        // loser_csv lost collision, overridden used album_artist override, filename_guess & existing_only stayed unsorted)
+        assert_eq!(plan_on.summary.csv_assisted_count, 5);
+        assert_eq!(plan_on.summary.unsorted_count, 2);
+        assert_eq!(plan_on.collisions.len(), 1);
+
+        // MissingTagRecord csv_assisted flags
+        let rec_for = |hash: ContentHash| {
+            plan_on
+                .missing_tag_records
+                .iter()
+                .find(|r| r.content_hash == hash)
+                .expect("missing tag record")
+        };
+        assert!(rec_for(csv_only_hash).csv_assisted);
+        assert!(!rec_for(csv_only_hash).routed_to_unsorted);
+        assert!(rec_for(partial_hash).csv_assisted);
+        assert!(!rec_for(partial_hash).routed_to_unsorted);
+        assert!(!rec_for(overridden_hash).csv_assisted);
+        assert!(rec_for(overridden_hash).override_applied);
+        assert!(rec_for(hybrid_hash).csv_assisted);
+        assert!(rec_for(hybrid_hash).override_applied);
+        assert!(rec_for(filename_guess_hash).routed_to_unsorted);
+        assert!(rec_for(existing_only_hash).routed_to_unsorted);
+        assert!(!rec_for(existing_only_hash).csv_assisted);
+        assert!(rec_for(shared_dup_hash).csv_assisted);
+        assert!(rec_for(comp_track_hash).csv_assisted);
+
+        // Playlist matching resolves vidCoheed via CSV-populated metadata, and vidOverride
+        // remains unmatched (confirming CSV artist did NOT leak onto overridden_hash!)
+        assert_eq!(plan_on.playlists[0].matched_entries.len(), 1);
+        assert_eq!(
+            plan_on.playlists[0].matched_entries[0]
+                .target_rel_path
+                .as_str(),
+            "Coheed & Cambria/In Keeping Secrets Of Silent Earth_ 3/A Lot Of Nothing_ IX.mp3"
+        );
+        assert_eq!(plan_on.playlists[0].unmatched_entries.len(), 1);
+        assert_eq!(
+            plan_on.playlists[0].unmatched_entries[0].video_id.as_str(),
+            "vidOverride"
+        );
     }
 }
