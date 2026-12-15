@@ -4,6 +4,9 @@
 .local
 .antigravitycli/
 
+# Scratch folder for in-progress runs
+work/
+
 # Build artifacts
 target/
 
