@@ -72,3 +72,39 @@
   compatibility when present). This handles untagged live recordings, covers,
   and generic `Track NN` rips whose CSV entries carry millisecond-accurate
   durations without conflating distinct releases or different artists.
+- [ ] **FR-05: Cached target library index for fast incremental `analyze`** —
+  Allow `music_organizer analyze` to reuse a prior target catalog/cache (stored
+  outside the library) keyed by `(rel_path, size_bytes, mtime)` so unchanged
+  files in `--target-library` skip re-hashing on incremental waves, with an
+  opt-in `--verify-target-hashes` flag to force full re-hashing.
+- [ ] **FR-06: One-command `import` workflow for routine purchases** — Add a
+  convenience `music_organizer import` subcommand (`--source`, `--target-root`,
+  `--work-dir`, `--apply`) that chains Stages 1–3 into a timestamped subfolder
+  under `--work-dir`, defaults to a dry-run preview, and stops cleanly for
+  review when collisions or `_Unsorted/` tracks are detected.
+- [ ] **FR-07: Safe, reversible quality upgrades (`--archive-replaced`)** — Add
+  an opt-in upgrade workflow (via `overrides.toml` or `--allow-quality-upgrades`
+  with `--archive-replaced`) that plans explicit replacement operations for
+  higher-quality same-format or cross-format upgrades, copies and
+  BLAKE3-verifies the new track first, and moves the superseded lower-quality
+  file into a separate archive folder rather than permanently deleting it.
+- [ ] **FR-08: `_Unsorted/` re-organization command** — Add a command or mode
+  that scans `_Unsorted/` inside `--target-root`, identifies tracks with newly
+  populated `Artist`/`Album` tags (or matching `overrides.toml` entries), copies
+  and verifies them into `<Artist>/<Album>/`, and removes or archives the
+  `_Unsorted/` originals only after post-copy BLAKE3 verification succeeds.
+- [ ] **FR-09: Optional workspace config file (`--config` for default paths)** —
+  Support an explicit configuration file (e.g., `./work/config.toml`) for
+  default `target_root`, `work_dir`, and `space_margin_mb` values while allowing
+  any CLI flag to override them and keeping unit tests hermetic.
+- [ ] **FR-10: Actionable-only starter `overrides.toml`** — Omit already-placed
+  tracks (missing only track number or title) from `--init-overrides` by default
+  so starter files contain only `_Unsorted/`, collisions, and ambiguous playlist
+  matches, with an opt-in `--include-placed-overrides` flag for the full output.
+- [ ] **FR-11: Prebuilt release packaging & custom Homebrew tap distribution** —
+  Add an automated tagged release workflow (GitHub Actions or `cargo-dist`)
+  producing prebuilt standalone macOS (`aarch64`/`x86_64` or universal) binaries
+  with SHA-256 checksums, publish/update a formula for a custom Homebrew tap
+  (`brew install <tap>/music_organizer`), and document zero-build installation
+  plus an optional macOS Finder Quick Action / Shortcut wrapper for
+  non-developer users.
