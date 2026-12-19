@@ -112,7 +112,7 @@ jobs:
           generate_release_notes: true
 
       - name: Update Homebrew tap repository (optional)
-        if: ${{ vars.HOMEBREW_TAP_REPO != '' && secrets.HOMEBREW_TAP_TOKEN != '' }}
+        if: ${{ vars.HOMEBREW_TAP_REPO != '' }}
         shell: bash
         env:
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
@@ -122,6 +122,10 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
+          if [[ -z "${TAP_TOKEN}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+            exit 0
+          fi
           git clone --branch "${TAP_BRANCH}" "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
           mkdir -p "tap-repo/$(dirname "${TAP_FORMULA_PATH}")"
           cp dist/music_organizer.rb "tap-repo/${TAP_FORMULA_PATH}"
