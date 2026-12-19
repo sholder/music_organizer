@@ -60,3 +60,15 @@
   In starter `overrides.toml` (`--init-overrides`), emit commented
   `[[playlist_overrides]]` blocks only for actionable `Ambiguous` playlist
   matches.
+
+## Backlog / Future Feature Requests
+
+- [ ] **FR-04: Duration-based Takeout CSV disambiguation in `plan`** — Extend
+  `--use-takeout-csv` in `music_organizer plan` so that when multiple rows in
+  `music uploads metadata.csv` share a normalized title (or when Google Takeout
+  appends a `(N)` suffix to duplicate filenames), candidate rows are
+  disambiguated using the audio file's probed duration (`duration_ms`) within a
+  tight tolerance (e.g., `<= 1 s` auto-match, guarded by embedded `artist`
+  compatibility when present). This handles untagged live recordings, covers,
+  and generic `Track NN` rips whose CSV entries carry millisecond-accurate
+  durations without conflating distinct releases or different artists.
