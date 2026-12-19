@@ -39,7 +39,7 @@ Docker Sandbox workflows.
 Once a release tag is published and your Homebrew tap is configured:
 
 ```bash
-brew install <tap>/music_organizer
+brew install sholder/holdertown/music_organizer
 ```
 
 See [Running & Development](docs/running.md#installation-macos-homebrew) for

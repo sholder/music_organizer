@@ -7,7 +7,7 @@ the prebuilt binary from your custom Homebrew tap once a release is published:
 
 ```bash
 # First-time install
-brew install <tap>/music_organizer
+brew install sholder/holdertown/music_organizer
 
 # Upgrade to the latest release
 brew update && brew upgrade music_organizer
@@ -37,9 +37,9 @@ Releases are built automatically by
 1. To auto-update your Homebrew tap repository on each tag, configure these
    GitHub Actions settings on `sholder/music_organizer`:
 
-   - **Variable** `HOMEBREW_TAP_REPO`: e.g. `sholder/homebrew-tap`
+   - **Variable** `HOMEBREW_TAP_REPO`: `user/repo-name`
    - **Secret** `HOMEBREW_TAP_TOKEN`: fine-grained PAT with `contents: write` on
-     the tap repo
+     the target repository
    - **Optional variables**: `HOMEBREW_TAP_BRANCH` (default `main`) and
      `HOMEBREW_TAP_FORMULA_PATH` (default `Formula/music_organizer.rb`)
 

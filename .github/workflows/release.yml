@@ -76,6 +76,9 @@ jobs:
         run: |
           set -euo pipefail
           cat > dist/music_organizer.rb <<EOF
+          # frozen_string_literal: true
+
+          # Formula for the music_organizer CLI tool
           class MusicOrganizer < Formula
             desc "Consolidate Google Takeout YouTube Music exports and album libraries"
             homepage "https://github.com/${REPO}"
