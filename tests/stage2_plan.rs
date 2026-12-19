@@ -646,3 +646,86 @@ fn stage2_plan_use_takeout_csv_flag_places_tagless_uploads_and_matches_playlists
     assert_eq!(snapshot_tree(&takeout), before);
     assert!(!target_root.exists());
 }
+
+#[test]
+fn stage2_plan_disambiguates_duplicate_titles_and_takeout_suffixes_by_duration() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let takeout = tmp.path().join("Takeout");
+    let uploads = takeout.join("YouTube and YouTube Music/music (library and uploads)");
+    std::fs::create_dir_all(&uploads).unwrap();
+
+    // 40 frames ≈ 1.04s -> Alpha / Studio Tape
+    std::fs::write(uploads.join("Track 01.mp3"), make_valid_mp3_bytes(40)).unwrap();
+    // 80 frames ≈ 2.09s with Google Takeout duplicate `(1)` suffix -> Beta / Live Tape
+    std::fs::write(uploads.join("Track 01 (1).mp3"), make_valid_mp3_bytes(80)).unwrap();
+    // 200 frames ≈ 5.22s with duplicate `(2)` suffix -> no CSV row within 1s, stays _Unsorted
+    std::fs::write(uploads.join("Track 01 (2).mp3"), make_valid_mp3_bytes(200)).unwrap();
+
+    std::fs::write(
+        uploads.join("music uploads metadata.csv"),
+        "Song Title,Album Title,Artist Name 1,Duration\n\
+         Track 01,Studio Tape,Alpha,1.04s\n\
+         Track 01,Live Tape,Beta,2.09s\n",
+    )
+    .unwrap();
+
+    let analysis_json = tmp.path().join("analysis.json");
+    let analysis_md = tmp.path().join("analysis.md");
+    assert!(
+        bin()
+            .arg("analyze")
+            .arg("--takeout")
+            .arg(&takeout)
+            .arg("--output")
+            .arg(&analysis_json)
+            .arg("--report")
+            .arg(&analysis_md)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let plan_json = tmp.path().join("plan.json");
+    let plan_md = tmp.path().join("plan.md");
+    let target_root = tmp.path().join("Unified");
+    assert!(
+        bin()
+            .arg("plan")
+            .arg("--analysis")
+            .arg(&analysis_json)
+            .arg("--target-root")
+            .arg(&target_root)
+            .arg("--use-takeout-csv")
+            .arg("--output")
+            .arg(&plan_json)
+            .arg("--report")
+            .arg(&plan_md)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let plan = MigrationPlan::from_json_str(&std::fs::read_to_string(&plan_json).unwrap()).unwrap();
+    assert_eq!(plan.summary.csv_assisted_count, 2);
+    assert_eq!(plan.summary.unsorted_count, 1);
+
+    let targets: Vec<&str> = plan
+        .copy_operations
+        .iter()
+        .map(|op| op.target_rel_path.as_str())
+        .collect();
+    assert!(
+        targets.contains(&"Alpha/Studio Tape/Track 01.mp3"),
+        "expected Alpha placement, got {targets:?}"
+    );
+    assert!(
+        targets.contains(&"Beta/Live Tape/Track 01.mp3"),
+        "expected Beta placement, got {targets:?}"
+    );
+    assert!(
+        targets.contains(&"_Unsorted/Track 01 (2).mp3"),
+        "expected out-of-tolerance track in _Unsorted, got {targets:?}"
+    );
+}

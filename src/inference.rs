@@ -9,8 +9,13 @@ use crate::domain::playlist::TakeoutMetadataEntry;
 use crate::domain::source::{AudioFileRecord, SourceRole};
 use crate::domain::time::TrackDuration;
 
-/// Duration tolerance used to disambiguate companion CSV rows sharing a song title.
+/// Duration tolerance used to disambiguate playlist matches against planned tracks.
 pub const DURATION_MATCH_TOLERANCE: Duration = Duration::from_secs(2);
+
+/// Tight duration tolerance (`<= 1 s`) used by [`CompanionCsvIndex`] to
+/// disambiguate companion CSV rows sharing a normalized title or matching a
+/// Google Takeout `(N)` duplicate filename suffix.
+pub const CSV_DISAMBIGUATION_TOLERANCE: Duration = Duration::from_secs(1);
 
 /// Normalizes a title, artist, album, or filename stem into a canonical
 /// comparison key (Unicode NFC, lowercase, `&` -> `and`, punctuation and `_`
@@ -69,6 +74,31 @@ fn strip_repeated_audio_extensions(filename: &str) -> &str {
     strip_audio_extension(first)
 }
 
+/// Strips a trailing Google Takeout duplicate counter suffix such as `(1)` or
+/// `(12)` from a filename stem, returning `None` if no valid suffix is present.
+///
+/// Matches positive integers `1..=999` without leading zeros so years like
+/// `(1999)` or markers like `(00)` and `(Live)` are left intact.
+pub fn strip_takeout_duplicate_suffix(stem: &str) -> Option<&str> {
+    let trimmed = stem.trim_end();
+    let without_close = trimmed.strip_suffix(')')?;
+    let open_idx = without_close.rfind('(')?;
+    let inner = &without_close[open_idx + 1..];
+    if inner.is_empty()
+        || inner.len() > 3
+        || inner.starts_with('0')
+        || !inner.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let prefix = without_close[..open_idx].trim_end();
+    if prefix.is_empty() {
+        None
+    } else {
+        Some(prefix)
+    }
+}
+
 /// In-memory index over companion Takeout metadata CSV entries keyed by
 /// normalized song title.
 #[derive(Debug, Clone, Default)]
@@ -101,6 +131,16 @@ impl CompanionCsvIndex {
         artist_hint: Option<&str>,
         duration_hint: Option<TrackDuration>,
     ) -> Option<&TakeoutMetadataEntry> {
+        self.lookup_inner(candidate_title, artist_hint, duration_hint, false)
+    }
+
+    fn lookup_inner(
+        &self,
+        candidate_title: &str,
+        artist_hint: Option<&str>,
+        duration_hint: Option<TrackDuration>,
+        require_duration_match: bool,
+    ) -> Option<&TakeoutMetadataEntry> {
         let key = normalize_match_key(candidate_title);
         if key.is_empty() {
             return None;
@@ -125,19 +165,37 @@ impl CompanionCsvIndex {
             }
         }
 
-        // 2. Narrow by track duration (within +/- 2 seconds) when multiple candidates remain.
-        if narrowed.len() > 1
+        // 2. For duplicate-suffix fallback lookups (`Song (1).mp3`), require a probed
+        // duration and a candidate within `CSV_DISAMBIGUATION_TOLERANCE`.
+        if require_duration_match {
+            let target_dur = duration_hint?;
+            narrowed.retain(|e| {
+                e.duration
+                    .is_some_and(|d| d.within_tolerance(target_dur, CSV_DISAMBIGUATION_TOLERANCE))
+            });
+            if narrowed.is_empty() {
+                return None;
+            }
+        } else if narrowed.len() > 1
             && let Some(target_dur) = duration_hint
         {
+            // 3. Narrow by track duration (within +/- 1 second) when multiple candidates remain.
+            // If no candidate matches and at least one carries a CSV duration, refuse to auto-match.
+            let any_has_duration = narrowed.iter().any(|e| e.duration.is_some());
             let by_dur: Vec<&TakeoutMetadataEntry> = narrowed
                 .iter()
                 .copied()
                 .filter(|e| {
-                    e.duration
-                        .is_some_and(|d| d.within_tolerance(target_dur, DURATION_MATCH_TOLERANCE))
+                    e.duration.is_some_and(|d| {
+                        d.within_tolerance(target_dur, CSV_DISAMBIGUATION_TOLERANCE)
+                    })
                 })
                 .collect();
-            if !by_dur.is_empty() {
+            if by_dur.is_empty() {
+                if any_has_duration {
+                    return None;
+                }
+            } else {
                 narrowed = by_dur;
             }
         }
@@ -368,25 +426,43 @@ pub fn infer_suggestions(
     // Priority 1: Companion Takeout CSV correlation
     let artist_hint = non_empty(record.tags.artist.as_deref())
         .or_else(|| non_empty(record.tags.album_artist.as_deref()));
-    let mut title_candidates: Vec<&str> = Vec::new();
+    let mut title_candidates: Vec<(&str, bool)> = Vec::new();
     if let Some(t) = non_empty(record.tags.title.as_deref()) {
-        title_candidates.push(t);
+        title_candidates.push((t, false));
     }
     let primary_stem = strip_audio_extension(&record.original_filename).trim();
     if !primary_stem.is_empty() {
-        title_candidates.push(primary_stem);
+        title_candidates.push((primary_stem, false));
     }
     let repeated_stem = strip_repeated_audio_extensions(&record.original_filename).trim();
     if !repeated_stem.is_empty() && repeated_stem != primary_stem {
-        title_candidates.push(repeated_stem);
+        title_candidates.push((repeated_stem, false));
     }
     if let Some(ref parsed_title) = parsed_filename.title {
-        title_candidates.push(parsed_title.as_str());
+        title_candidates.push((parsed_title.as_str(), false));
     }
 
-    for candidate in title_candidates {
-        if let Some(matched) = csv_index.lookup(candidate, artist_hint, record.properties.duration)
+    // Fallback candidates with Google Takeout duplicate `(N)` suffix stripped,
+    // tried only after all exact candidates so literal titles like `Song (1)` win.
+    let mut suffix_candidates: Vec<&str> = Vec::new();
+    for &(candidate, _) in &title_candidates {
+        if let Some(stripped) = strip_takeout_duplicate_suffix(candidate)
+            && !suffix_candidates.contains(&stripped)
         {
+            suffix_candidates.push(stripped);
+        }
+    }
+    for stripped in suffix_candidates {
+        title_candidates.push((stripped, true));
+    }
+
+    for (candidate, require_duration_match) in title_candidates {
+        if let Some(matched) = csv_index.lookup_inner(
+            candidate,
+            artist_hint,
+            record.properties.duration,
+            require_duration_match,
+        ) {
             if !has_artist
                 && suggestions.artist.is_none()
                 && let Some(primary_artist) = matched.artists.first().map(|s| s.trim())
@@ -740,5 +816,285 @@ mod tests {
         );
         // Embedded title already exists -> no title suggestion emitted
         assert_eq!(sug.title, None);
+    }
+
+    #[test]
+    fn strip_takeout_duplicate_suffix_handles_valid_and_invalid_forms() {
+        let cases = [
+            ("Track 01 (1)", Some("Track 01")),
+            ("Track 01(2)", Some("Track 01")),
+            ("My Song  (12)", Some("My Song")),
+            ("Song (999)", Some("Song")),
+            ("Song (0)", None),
+            ("Song (01)", None),
+            ("Song (1999)", None),
+            ("Song (Live)", None),
+            ("(1)", None),
+            ("Track 01", None),
+            ("", None),
+        ];
+
+        let mut failures = Vec::new();
+        for (input, expected) in cases {
+            let actual = strip_takeout_duplicate_suffix(input);
+            if actual != expected {
+                failures.push(format!("{input:?}: got {actual:?}, expected {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn csv_disambiguation_enforces_one_second_tolerance_and_rejects_ambiguity() {
+        let entries = vec![
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Track 01".to_string()),
+                album: Some("Release A".to_string()),
+                artists: vec!["Artist A".to_string()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Track 01".to_string()),
+                album: Some("Release B".to_string()),
+                artists: vec!["Artist B".to_string()],
+                duration: Some(TrackDuration::from_millis(210_000)),
+            },
+        ];
+        let index = CompanionCsvIndex::build(&entries);
+
+        // Exactly 1000ms difference -> matches Release A
+        let matched = index
+            .lookup("Track 01", None, Some(TrackDuration::from_millis(181_000)))
+            .expect("1s diff matches");
+        assert_eq!(matched.album.as_deref(), Some("Release A"));
+
+        // 1500ms difference -> outside 1s tolerance, must NOT auto-match
+        assert!(
+            index
+                .lookup("Track 01", None, Some(TrackDuration::from_millis(181_500)))
+                .is_none()
+        );
+
+        // Two distinct releases both within 1s -> ambiguous, must return None
+        let close_entries = vec![
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Cover Song".to_string()),
+                album: Some("Original Album".to_string()),
+                artists: vec!["Original Artist".to_string()],
+                duration: Some(TrackDuration::from_millis(200_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Cover Song".to_string()),
+                album: Some("Cover Album".to_string()),
+                artists: vec!["Cover Artist".to_string()],
+                duration: Some(TrackDuration::from_millis(200_800)),
+            },
+        ];
+        let close_index = CompanionCsvIndex::build(&close_entries);
+        assert!(
+            close_index
+                .lookup(
+                    "Cover Song",
+                    None,
+                    Some(TrackDuration::from_millis(200_400))
+                )
+                .is_none()
+        );
+
+        // Embedded artist hint breaks tie even when durations are both within 1s
+        let by_artist = close_index
+            .lookup(
+                "Cover Song",
+                Some("Cover Artist"),
+                Some(TrackDuration::from_millis(200_400)),
+            )
+            .expect("artist hint resolves close duration tie");
+        assert_eq!(by_artist.album.as_deref(), Some("Cover Album"));
+    }
+
+    #[test]
+    fn csv_disambiguation_rejects_same_identity_when_duration_is_out_of_tolerance() {
+        let entries = vec![
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Live Song".to_string()),
+                album: Some("Same Album".to_string()),
+                artists: vec!["Same Band".to_string()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Live Song".to_string()),
+                album: Some("Same Album".to_string()),
+                artists: vec!["Same Band".to_string()],
+                duration: Some(TrackDuration::from_millis(300_000)),
+            },
+        ];
+        let index = CompanionCsvIndex::build(&entries);
+
+        // Neither row is within 1s of 240s -> must NOT return an arbitrary row
+        assert!(
+            index
+                .lookup("Live Song", None, Some(TrackDuration::from_millis(240_000)))
+                .is_none()
+        );
+
+        // When no CSV rows have a duration, identical-identity duplicates still pick the richest row
+        let no_dur_entries = vec![
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music library songs.csv").unwrap(),
+                video_id: None,
+                title: Some("No Duration".to_string()),
+                album: Some("Same Album".to_string()),
+                artists: vec!["Same Band".to_string()],
+                duration: None,
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music library songs.csv").unwrap(),
+                video_id: Some(crate::domain::ids::VideoId::new("vidNoDur").unwrap()),
+                title: Some("No Duration".to_string()),
+                album: Some("Same Album".to_string()),
+                artists: vec!["Same Band".to_string()],
+                duration: None,
+            },
+        ];
+        let no_dur_index = CompanionCsvIndex::build(&no_dur_entries);
+        let best = no_dur_index
+            .lookup(
+                "No Duration",
+                None,
+                Some(TrackDuration::from_millis(180_000)),
+            )
+            .expect("duration-less identical-identity rows still resolve");
+        assert!(best.video_id.is_some());
+    }
+
+    #[test]
+    fn infer_suggestions_strips_takeout_duplicate_suffix_with_duration_guard() {
+        let entries = vec![
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Track 01".to_string()),
+                album: Some("Studio Session".to_string()),
+                artists: vec!["Alpha".to_string()],
+                duration: Some(TrackDuration::from_millis(180_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Track 01".to_string()),
+                album: Some("Live Session".to_string()),
+                artists: vec!["Beta".to_string()],
+                duration: Some(TrackDuration::from_millis(240_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Unique Song".to_string()),
+                album: Some("First Album".to_string()),
+                artists: vec!["Gamma".to_string()],
+                duration: Some(TrackDuration::from_millis(150_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Literal (1)".to_string()),
+                album: Some("Literal Album".to_string()),
+                artists: vec!["Delta".to_string()],
+                duration: Some(TrackDuration::from_millis(90_000)),
+            },
+            TakeoutMetadataEntry {
+                source_csv_rel: RelativePath::new("music uploads metadata.csv").unwrap(),
+                video_id: None,
+                title: Some("Literal".to_string()),
+                album: Some("Wrong Album".to_string()),
+                artists: vec!["Wrong".to_string()],
+                duration: Some(TrackDuration::from_millis(90_000)),
+            },
+        ];
+        let index = CompanionCsvIndex::build(&entries);
+
+        // Duplicate-suffixed filename disambiguates via duration to Beta / Live Session
+        let dup_rec = make_record(
+            "Track 01 (1).mp3",
+            Some("music (library and uploads)"),
+            AudioTags::default(),
+            Some(240_300),
+        );
+        let dup_sug = infer_suggestions(&dup_rec, SourceRole::TakeoutExport, &index);
+        assert_eq!(
+            dup_sug
+                .artist
+                .as_ref()
+                .map(|f| (f.value.as_str(), f.source)),
+            Some(("Beta", InferenceSource::CompanionCsv))
+        );
+        assert_eq!(
+            dup_sug.album.as_ref().map(|f| f.value.as_str()),
+            Some("Live Session")
+        );
+
+        // Duplicate-suffixed filename without space before `(N)` also matches
+        let dup_nospace = make_record(
+            "Track 01(2).mp3",
+            Some("music (library and uploads)"),
+            AudioTags::default(),
+            Some(179_800),
+        );
+        let sug_nospace = infer_suggestions(&dup_nospace, SourceRole::TakeoutExport, &index);
+        assert_eq!(
+            sug_nospace.artist.as_ref().map(|f| f.value.as_str()),
+            Some("Alpha")
+        );
+
+        // Single CSV row with mismatched duration must NOT auto-match a `(1)` file
+        let mismatch = make_record(
+            "Unique Song (1).mp3",
+            Some("music (library and uploads)"),
+            AudioTags::default(),
+            Some(300_000),
+        );
+        let mismatch_sug = infer_suggestions(&mismatch, SourceRole::TakeoutExport, &index);
+        assert_eq!(mismatch_sug.artist, None);
+        assert_eq!(mismatch_sug.album, None);
+
+        // Missing probed duration must NOT auto-match a `(1)` suffix-stripped file
+        let no_dur = make_record(
+            "Unique Song (1).mp3",
+            Some("music (library and uploads)"),
+            AudioTags::default(),
+            None,
+        );
+        let no_dur_sug = infer_suggestions(&no_dur, SourceRole::TakeoutExport, &index);
+        assert_eq!(no_dur_sug.artist, None);
+        assert_eq!(no_dur_sug.album, None);
+
+        // Exact CSV title `"Literal (1)"` takes priority over stripping `(1)`
+        let literal = make_record(
+            "Literal (1).mp3",
+            Some("music (library and uploads)"),
+            AudioTags::default(),
+            Some(90_000),
+        );
+        let literal_sug = infer_suggestions(&literal, SourceRole::TakeoutExport, &index);
+        assert_eq!(
+            literal_sug.artist.as_ref().map(|f| f.value.as_str()),
+            Some("Delta")
+        );
+        assert_eq!(
+            literal_sug.album.as_ref().map(|f| f.value.as_str()),
+            Some("Literal Album")
+        );
     }
 }

@@ -3,9 +3,9 @@
 ## Project Status
 
 - **Active Phase**: All planned phases complete (Phases 0–6 & Stage 2 Usability
-  FRs `FR-01`–`FR-03`)
-- **Unit Tests**: `127 passed; 0 failed` (`src/lib.rs`), plus
-  `22 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+  FRs `FR-01`–`FR-04`)
+- **Unit Tests**: `131 passed; 0 failed` (`src/lib.rs`), plus
+  `23 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`, `tests/stage3_execute.rs`,
   `tests/e2e_hardening.rs`, `tests/write_boundary_audit.rs`) via `just test`
 
@@ -60,18 +60,17 @@
   In starter `overrides.toml` (`--init-overrides`), emit commented
   `[[playlist_overrides]]` blocks only for actionable `Ambiguous` playlist
   matches.
-
-## Backlog / Future Feature Requests
-
-- [ ] **FR-04: Duration-based Takeout CSV disambiguation in `plan`** — Extend
+- [x] **FR-04: Duration-based Takeout CSV disambiguation in `plan`** — Extend
   `--use-takeout-csv` in `music_organizer plan` so that when multiple rows in
   `music uploads metadata.csv` share a normalized title (or when Google Takeout
   appends a `(N)` suffix to duplicate filenames), candidate rows are
   disambiguated using the audio file's probed duration (`duration_ms`) within a
-  tight tolerance (e.g., `<= 1 s` auto-match, guarded by embedded `artist`
-  compatibility when present). This handles untagged live recordings, covers,
-  and generic `Track NN` rips whose CSV entries carry millisecond-accurate
-  durations without conflating distinct releases or different artists.
+  tight tolerance (`<= 1 s` auto-match via `CSV_DISAMBIGUATION_TOLERANCE`,
+  guarded by embedded `artist` compatibility when present). Refuse to auto-match
+  when no candidate falls within tolerance or multiple distinct releases tie.
+
+## Backlog / Future Feature Requests
+
 - [ ] **FR-05: Cached target library index for fast incremental `analyze`** —
   Allow `music_organizer analyze` to reuse a prior target catalog/cache (stored
   outside the library) keyed by `(rel_path, size_bytes, mtime)` so unchanged
