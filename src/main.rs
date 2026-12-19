@@ -91,5 +91,56 @@ fn main() -> ExitCode {
                 ExitCode::from(err.exit_code())
             }
         },
+        ValidatedCommand::Import(args) => {
+            let started = Instant::now();
+            match stages::import::run_import(&args) {
+                Ok(result) => match result.status {
+                    stages::import::ImportStatus::StoppedForReview {
+                        starter_overrides_path,
+                    } => {
+                        println!(
+                            "Import stopped for review in {} ({} collision(s), {} unsorted track(s)). Artifacts: {} | Report: {} | Starter overrides: {}",
+                            report::format_duration(started.elapsed()),
+                            result.plan.summary.collision_count,
+                            result.plan.summary.unsorted_count,
+                            result.run_dir.display(),
+                            result.run_dir.join("plan_report.md").display(),
+                            starter_overrides_path.display(),
+                        );
+                        ExitCode::from(EXIT_OK)
+                    }
+                    stages::import::ImportStatus::DryRunPreview { .. } => {
+                        println!(
+                            "Import dry-run preview completed in {} ({} file copy(s), {}). Re-run with --apply to copy files. Artifacts: {}",
+                            report::format_duration(started.elapsed()),
+                            result.plan.summary.total_files_to_copy,
+                            report::format_bytes(result.plan.summary.total_bytes_to_copy),
+                            result.run_dir.display(),
+                        );
+                        ExitCode::from(EXIT_OK)
+                    }
+                    stages::import::ImportStatus::Applied { execution } => {
+                        println!(
+                            "Import applied in {}: {} copied ({}), {} skipped (already verified), {} failed. Artifacts: {}",
+                            report::format_duration(started.elapsed()),
+                            execution.summary.copied_count,
+                            report::format_bytes(execution.summary.total_bytes_copied),
+                            execution.summary.skipped_already_present_count,
+                            execution.summary.failed_count,
+                            result.run_dir.display(),
+                        );
+                        if execution.summary.has_failures() {
+                            ExitCode::from(EXIT_RUNTIME_ERROR)
+                        } else {
+                            ExitCode::from(EXIT_OK)
+                        }
+                    }
+                },
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(err.exit_code())
+                }
+            }
+        }
     }
 }

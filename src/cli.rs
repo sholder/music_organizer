@@ -15,6 +15,9 @@ pub enum CliValidationError {
     #[error("analyze requires at least one --takeout or --existing-library directory")]
     MissingAnalyzeSources,
 
+    #[error("import requires at least one --source directory")]
+    MissingImportSources,
+
     #[error("invalid {flag}: path must not be empty")]
     EmptyPath { flag: &'static str },
 
@@ -39,6 +42,8 @@ pub enum Command {
     Plan(PlanArgs),
     /// Stage 3 (destination writes only): verify pre-flight checks and execute a migration plan.
     Execute(ExecuteArgs),
+    /// Convenience workflow: chain Stages 1–3 into a timestamped folder under `--work-dir`.
+    Import(ImportArgs),
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -148,11 +153,43 @@ pub struct ExecuteArgs {
     pub report: PathBuf,
 }
 
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct ImportArgs {
+    /// Incoming album/purchase directory to import (repeatable).
+    #[arg(long = "source", value_name = "DIR", required = true)]
+    pub source: Vec<PathBuf>,
+
+    /// Destination root directory for the unified music library.
+    #[arg(long = "target-root", value_name = "DIR")]
+    pub target_root: PathBuf,
+
+    /// Working directory where timestamped import run artifacts are written.
+    #[arg(long = "work-dir", value_name = "DIR")]
+    pub work_dir: PathBuf,
+
+    /// Execute copies into `--target-root` (default is a dry-run preview).
+    #[arg(long = "apply", default_value_t = false)]
+    pub apply: bool,
+
+    /// Top-level folder name inside `--target-root` for tracks missing Artist or Album.
+    #[arg(
+        long = "unsorted-dir",
+        value_name = "NAME",
+        default_value = "_Unsorted"
+    )]
+    pub unsorted_dir: String,
+
+    /// Extra free-space safety margin in MiB required on the destination volume.
+    #[arg(long = "space-margin-mb", value_name = "MB", default_value_t = 100)]
+    pub space_margin_mb: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidatedCommand {
     Analyze(AnalyzeArgs),
     Plan(PlanArgs),
     Execute(ExecuteArgs),
+    Import(ImportArgs),
 }
 
 impl Cli {
@@ -193,39 +230,7 @@ impl Cli {
                 ensure_non_empty_path("--output", &args.output)?;
                 ensure_non_empty_path("--report", &args.report)?;
 
-                let trimmed = args.unsorted_dir.trim();
-                if trimmed.is_empty() {
-                    return Err(CliValidationError::InvalidUnsortedDir {
-                        value: args.unsorted_dir,
-                        reason: "directory name must not be empty".to_string(),
-                    });
-                }
-                if trimmed.chars().all(|c| c == '.' || c.is_whitespace()) {
-                    return Err(CliValidationError::InvalidUnsortedDir {
-                        value: args.unsorted_dir,
-                        reason: "directory name must not consist only of dots".to_string(),
-                    });
-                }
-                if trimmed
-                    .chars()
-                    .any(|c| matches!(c, '/' | '\\') || c.is_control())
-                {
-                    return Err(CliValidationError::InvalidUnsortedDir {
-                        value: args.unsorted_dir,
-                        reason: "directory name must be a single path segment without separators or control characters".to_string(),
-                    });
-                }
-                let sanitized = crate::sanitize::sanitize_segment(trimmed);
-                if crate::sanitize::CaseFoldedPath::from_str_segment(&sanitized).as_str()
-                    == "playlists"
-                {
-                    return Err(CliValidationError::InvalidUnsortedDir {
-                        value: args.unsorted_dir,
-                        reason: "directory name collides with reserved 'Playlists' folder"
-                            .to_string(),
-                    });
-                }
-                args.unsorted_dir = sanitized;
+                args.unsorted_dir = validate_unsorted_dir_arg(args.unsorted_dir)?;
                 Ok(ValidatedCommand::Plan(args))
             }
             Command::Execute(args) => {
@@ -234,8 +239,53 @@ impl Cli {
                 ensure_non_empty_path("--report", &args.report)?;
                 Ok(ValidatedCommand::Execute(args))
             }
+            Command::Import(mut args) => {
+                if args.source.is_empty() {
+                    return Err(CliValidationError::MissingImportSources);
+                }
+                for path in &args.source {
+                    ensure_non_empty_path("--source", path)?;
+                }
+                ensure_non_empty_path("--target-root", &args.target_root)?;
+                ensure_non_empty_path("--work-dir", &args.work_dir)?;
+                args.unsorted_dir = validate_unsorted_dir_arg(args.unsorted_dir)?;
+                Ok(ValidatedCommand::Import(args))
+            }
         }
     }
+}
+
+fn validate_unsorted_dir_arg(raw: String) -> Result<String, CliValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliValidationError::InvalidUnsortedDir {
+            value: raw,
+            reason: "directory name must not be empty".to_string(),
+        });
+    }
+    if trimmed.chars().all(|c| c == '.' || c.is_whitespace()) {
+        return Err(CliValidationError::InvalidUnsortedDir {
+            value: raw,
+            reason: "directory name must not consist only of dots".to_string(),
+        });
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '/' | '\\') || c.is_control())
+    {
+        return Err(CliValidationError::InvalidUnsortedDir {
+            value: raw,
+            reason: "directory name must be a single path segment without separators or control characters".to_string(),
+        });
+    }
+    let sanitized = crate::sanitize::sanitize_segment(trimmed);
+    if crate::sanitize::CaseFoldedPath::from_str_segment(&sanitized).as_str() == "playlists" {
+        return Err(CliValidationError::InvalidUnsortedDir {
+            value: raw,
+            reason: "directory name collides with reserved 'Playlists' folder".to_string(),
+        });
+    }
+    Ok(sanitized)
 }
 
 fn ensure_non_empty_path(flag: &'static str, path: &Path) -> Result<(), CliValidationError> {
@@ -531,5 +581,73 @@ mod tests {
         assert_eq!(args.space_margin_mb, 250);
         assert_eq!(args.log, PathBuf::from("execution_log.jsonl"));
         assert_eq!(args.report, PathBuf::from("execution_report.md"));
+    }
+
+    #[test]
+    fn import_parses_defaults_apply_and_validates_sources() {
+        let cli = Cli::try_parse_from([
+            "music_organizer",
+            "import",
+            "--source",
+            "NewAlbum",
+            "--target-root",
+            "Unified",
+            "--work-dir",
+            "work",
+        ])
+        .expect("parse import");
+
+        let ValidatedCommand::Import(args) = cli.into_validated().expect("validate import") else {
+            panic!("expected Import variant");
+        };
+        assert_eq!(args.source, vec![PathBuf::from("NewAlbum")]);
+        assert_eq!(args.target_root, PathBuf::from("Unified"));
+        assert_eq!(args.work_dir, PathBuf::from("work"));
+        assert!(!args.apply);
+        assert_eq!(args.unsorted_dir, "_Unsorted");
+        assert_eq!(args.space_margin_mb, 100);
+
+        let cli_apply = Cli::try_parse_from([
+            "music_organizer",
+            "import",
+            "--source",
+            "AlbumA",
+            "--source",
+            "AlbumB",
+            "--target-root",
+            "Unified",
+            "--work-dir",
+            "work",
+            "--apply",
+            "--space-margin-mb",
+            "250",
+        ])
+        .expect("parse import --apply");
+        let ValidatedCommand::Import(apply_args) =
+            cli_apply.into_validated().expect("validate import --apply")
+        else {
+            panic!("expected Import variant");
+        };
+        assert_eq!(
+            apply_args.source,
+            vec![PathBuf::from("AlbumA"), PathBuf::from("AlbumB")]
+        );
+        assert!(apply_args.apply);
+        assert_eq!(apply_args.space_margin_mb, 250);
+
+        let empty_sources = Cli {
+            command: Command::Import(ImportArgs {
+                source: Vec::new(),
+                target_root: PathBuf::from("Unified"),
+                work_dir: PathBuf::from("work"),
+                apply: false,
+                unsorted_dir: "_Unsorted".to_string(),
+                space_margin_mb: 100,
+            }),
+        };
+        assert_eq!(
+            empty_sources.into_validated(),
+            Err(CliValidationError::MissingImportSources)
+        );
     }
 }

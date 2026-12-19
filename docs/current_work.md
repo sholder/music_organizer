@@ -3,11 +3,12 @@
 ## Project Status
 
 - **Active Phase**: All planned phases complete (Phases 0–6 & Stage 2 Usability
-  FRs `FR-01`–`FR-05`)
-- **Unit Tests**: `136 passed; 0 failed` (`src/lib.rs`), plus
-  `24 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+  FRs `FR-01`–`FR-06`)
+- **Unit Tests**: `138 passed; 0 failed` (`src/lib.rs`), plus
+  `28 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`, `tests/stage3_execute.rs`,
-  `tests/e2e_hardening.rs`, `tests/write_boundary_audit.rs`) via `just test`
+  `tests/stage4_import.rs`, `tests/e2e_hardening.rs`,
+  `tests/write_boundary_audit.rs`) via `just test`
 
 ## Environment Summary
 
@@ -75,14 +76,16 @@
   `(rel_path, size_bytes, mtime)` so unchanged files in `--target-library` skip
   re-hashing and probing on incremental waves; rebuilds automatically on target
   root mismatch and fails fast on invalid schema/JSON or in-library cache paths.
+- [x] **FR-06: One-command `import` workflow for routine purchases** — Added
+  `music_organizer import` (`--source`, `--target-root`, `--work-dir`,
+  `--apply`, `--unsorted-dir`, `--space-margin-mb`) chaining Stages 1–3 into a
+  collision-free timestamped subfolder under `--work-dir` while sharing
+  `<work-dir>/target_cache.json`. Defaults to a dry-run preview and stops
+  cleanly (writing a starter `overrides.toml`) when collisions or `_Unsorted/`
+  tracks are detected.
 
 ## Backlog / Future Feature Requests
 
-- [ ] **FR-06: One-command `import` workflow for routine purchases** — Add a
-  convenience `music_organizer import` subcommand (`--source`, `--target-root`,
-  `--work-dir`, `--apply`) that chains Stages 1–3 into a timestamped subfolder
-  under `--work-dir`, defaults to a dry-run preview, and stops cleanly for
-  review when collisions or `_Unsorted/` tracks are detected.
 - [ ] **FR-07: Safe, reversible quality upgrades (`--archive-replaced`)** — Add
   an opt-in upgrade workflow (via `overrides.toml` or `--allow-quality-upgrades`
   with `--archive-replaced`) that plans explicit replacement operations for
