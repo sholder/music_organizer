@@ -6,6 +6,7 @@ pub mod overrides;
 pub mod plan;
 pub mod playlist;
 pub mod source;
+pub mod target_cache;
 pub mod time;
 
 use serde::Deserialize;

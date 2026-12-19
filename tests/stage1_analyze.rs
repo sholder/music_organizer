@@ -402,3 +402,155 @@ fn stage1_analyze_refuses_writing_artifacts_inside_source_roots() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!bad_output.exists());
 }
+
+#[test]
+fn stage1_analyze_target_cache_reuses_unchanged_and_handles_changes_and_errors() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let takeout = tmp.path().join("Takeout");
+    let target = tmp.path().join("Unified");
+    let target_album = target.join("Artist/Album");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&takeout).unwrap();
+    std::fs::create_dir_all(&target_album).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    std::fs::write(takeout.join("new.wav"), make_valid_wav_bytes(4_410)).unwrap();
+    let track1 = target_album.join("01 - First.wav");
+    let track2 = target_album.join("02 - Second.wav");
+    std::fs::write(&track1, make_valid_wav_bytes(4_410)).unwrap();
+    std::fs::write(&track2, make_valid_wav_bytes(8_820)).unwrap();
+    std::fs::write(target_album.join("cover.jpg"), b"cover-bytes").unwrap();
+
+    let cache_path = work.join("target_cache.json");
+    let analysis_json = work.join("analysis.json");
+    let report_md = work.join("report.md");
+
+    // 1. Refuse storing cache inside --target-library (exit code 2)
+    let inside_cache = target.join("target_cache.json");
+    let bad_loc = bin()
+        .arg("analyze")
+        .arg("--takeout")
+        .arg(&takeout)
+        .arg("--target-library")
+        .arg(&target)
+        .arg("--target-cache")
+        .arg(&inside_cache)
+        .arg("--output")
+        .arg(&analysis_json)
+        .arg("--report")
+        .arg(&report_md)
+        .output()
+        .expect("run analyze with cache inside target");
+    assert_eq!(bad_loc.status.code(), Some(2));
+    assert!(!inside_cache.exists());
+
+    // 2. First run builds cache (0 reused, 2 audio + 1 art hashed)
+    let run1 = bin()
+        .arg("analyze")
+        .arg("--takeout")
+        .arg(&takeout)
+        .arg("--target-library")
+        .arg(&target)
+        .arg("--target-cache")
+        .arg(&cache_path)
+        .arg("--output")
+        .arg(&analysis_json)
+        .arg("--report")
+        .arg(&report_md)
+        .output()
+        .expect("run analyze (1)");
+    assert!(
+        run1.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let stdout1 = String::from_utf8_lossy(&run1.stdout);
+    assert!(
+        stdout1.contains("0 audio reused, 2 hashed/probed; 0 art reused, 1 hashed"),
+        "unexpected stdout1: {stdout1}"
+    );
+    assert!(cache_path.is_file());
+
+    // 3. Add a third track and remove the second; run2 reuses track1 + cover and hashes track3
+    let track3 = target_album.join("03 - Third.wav");
+    std::fs::remove_file(&track2).unwrap();
+    std::fs::write(&track3, make_valid_wav_bytes(13_230)).unwrap();
+
+    let run2 = bin()
+        .arg("analyze")
+        .arg("--takeout")
+        .arg(&takeout)
+        .arg("--target-library")
+        .arg(&target)
+        .arg("--target-cache")
+        .arg(&cache_path)
+        .arg("--output")
+        .arg(&analysis_json)
+        .arg("--report")
+        .arg(&report_md)
+        .output()
+        .expect("run analyze (2)");
+    assert!(
+        run2.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let stdout2 = String::from_utf8_lossy(&run2.stdout);
+    assert!(
+        stdout2.contains("1 audio reused, 1 hashed/probed; 1 art reused, 0 hashed"),
+        "unexpected stdout2: {stdout2}"
+    );
+    let catalog2 =
+        AnalysisCatalog::from_json_str(&std::fs::read_to_string(&analysis_json).unwrap()).unwrap();
+    let target_files: Vec<&str> = catalog2
+        .audio_files
+        .iter()
+        .filter(|f| f.root_id.as_str() == "target")
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(
+        target_files,
+        vec!["Artist/Album/01 - First.wav", "Artist/Album/03 - Third.wav"]
+    );
+
+    // 4. --verify-target-hashes forces full re-hashing
+    let run3 = bin()
+        .arg("analyze")
+        .arg("--takeout")
+        .arg(&takeout)
+        .arg("--target-library")
+        .arg(&target)
+        .arg("--target-cache")
+        .arg(&cache_path)
+        .arg("--verify-target-hashes")
+        .arg("--output")
+        .arg(&analysis_json)
+        .arg("--report")
+        .arg(&report_md)
+        .output()
+        .expect("run analyze (3)");
+    assert!(run3.status.success());
+    let stdout3 = String::from_utf8_lossy(&run3.stdout);
+    assert!(
+        stdout3.contains("0 audio reused, 2 hashed/probed; 0 art reused, 1 hashed"),
+        "unexpected stdout3: {stdout3}"
+    );
+
+    // 5. Unsupported schema version in cache fails with exit code 2
+    std::fs::write(&cache_path, r#"{"schema_version": 99}"#).unwrap();
+    let bad_schema = bin()
+        .arg("analyze")
+        .arg("--takeout")
+        .arg(&takeout)
+        .arg("--target-library")
+        .arg(&target)
+        .arg("--target-cache")
+        .arg(&cache_path)
+        .arg("--output")
+        .arg(&analysis_json)
+        .arg("--report")
+        .arg(&report_md)
+        .output()
+        .expect("run analyze with bad cache schema");
+    assert_eq!(bad_schema.status.code(), Some(2));
+}

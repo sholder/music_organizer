@@ -55,6 +55,16 @@ pub struct AnalyzeArgs {
     #[arg(long = "target-library", value_name = "DIR")]
     pub target_library: Option<PathBuf>,
 
+    /// Optional JSON cache file (stored outside all libraries) to skip re-hashing
+    /// unchanged files in `--target-library` on incremental runs.
+    #[arg(long = "target-cache", value_name = "FILE")]
+    pub target_cache: Option<PathBuf>,
+
+    /// Force full BLAKE3 re-hashing of `--target-library` even when `--target-cache`
+    /// contains matching entries.
+    #[arg(long = "verify-target-hashes", default_value_t = false)]
+    pub verify_target_hashes: bool,
+
     /// Path to write the Stage 1 analysis JSON catalog.
     #[arg(long = "output", value_name = "FILE", default_value = "analysis.json")]
     pub output: PathBuf,
@@ -164,6 +174,9 @@ impl Cli {
                 if let Some(path) = &args.target_library {
                     ensure_non_empty_path("--target-library", path)?;
                 }
+                if let Some(path) = &args.target_cache {
+                    ensure_non_empty_path("--target-cache", path)?;
+                }
                 ensure_non_empty_path("--output", &args.output)?;
                 ensure_non_empty_path("--report", &args.report)?;
                 Ok(ValidatedCommand::Analyze(args))
@@ -263,8 +276,33 @@ mod tests {
         );
         assert_eq!(args.existing_library, vec![PathBuf::from("OldLib")]);
         assert_eq!(args.target_library, Some(PathBuf::from("Unified")));
+        assert_eq!(args.target_cache, None);
+        assert!(!args.verify_target_hashes);
         assert_eq!(args.output, PathBuf::from("analysis.json"));
         assert_eq!(args.report, PathBuf::from("analysis_report.md"));
+
+        let cli_cached = Cli::try_parse_from([
+            "music_organizer",
+            "analyze",
+            "--takeout",
+            "Takeout",
+            "--target-library",
+            "Unified",
+            "--target-cache",
+            "work/target_cache.json",
+            "--verify-target-hashes",
+        ])
+        .expect("parse analyze with target cache flags");
+        let ValidatedCommand::Analyze(cached_args) =
+            cli_cached.into_validated().expect("validate analyze")
+        else {
+            panic!("expected Analyze variant");
+        };
+        assert_eq!(
+            cached_args.target_cache,
+            Some(PathBuf::from("work/target_cache.json"))
+        );
+        assert!(cached_args.verify_target_hashes);
     }
 
     #[test]
@@ -425,6 +463,8 @@ mod tests {
                 takeout: vec![PathBuf::new()],
                 existing_library: Vec::new(),
                 target_library: None,
+                target_cache: None,
+                verify_target_hashes: false,
                 output: PathBuf::from("analysis.json"),
                 report: PathBuf::from("analysis_report.md"),
             }),

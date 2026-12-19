@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::domain::analysis::AnalysisCatalog;
 use crate::domain::execution::ExecutionEvent;
 use crate::domain::plan::MigrationPlan;
+use crate::domain::target_cache::TargetLibraryCache;
 
 use super::IoError;
 
@@ -82,6 +83,17 @@ impl ArtifactWriter {
     ) -> Result<(), IoError> {
         self.validate_json_path(path)?;
         let json = catalog.to_json_pretty()?;
+        self.write_text_file(path, &format!("{json}\n"))
+    }
+
+    /// Writes a versioned Stage 1 [`TargetLibraryCache`] to a `.json` file.
+    pub fn write_target_cache(
+        &self,
+        path: &Path,
+        cache: &TargetLibraryCache,
+    ) -> Result<(), IoError> {
+        self.validate_json_path(path)?;
+        let json = cache.to_json_pretty()?;
         self.write_text_file(path, &format!("{json}\n"))
     }
 

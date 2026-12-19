@@ -3,9 +3,9 @@
 ## Project Status
 
 - **Active Phase**: All planned phases complete (Phases 0–6 & Stage 2 Usability
-  FRs `FR-01`–`FR-04`)
-- **Unit Tests**: `131 passed; 0 failed` (`src/lib.rs`), plus
-  `23 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+  FRs `FR-01`–`FR-05`)
+- **Unit Tests**: `136 passed; 0 failed` (`src/lib.rs`), plus
+  `24 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`, `tests/stage3_execute.rs`,
   `tests/e2e_hardening.rs`, `tests/write_boundary_audit.rs`) via `just test`
 
@@ -68,14 +68,16 @@
   tight tolerance (`<= 1 s` auto-match via `CSV_DISAMBIGUATION_TOLERANCE`,
   guarded by embedded `artist` compatibility when present). Refuse to auto-match
   when no candidate falls within tolerance or multiple distinct releases tie.
+- [x] **FR-05: Cached target library index for fast incremental `analyze`** —
+  Added `--target-cache <FILE>` (stored outside all libraries via
+  `ArtifactWriter`) and `--verify-target-hashes` to `music_organizer analyze`.
+  Persists a versioned `TargetLibraryCache` keyed by
+  `(rel_path, size_bytes, mtime)` so unchanged files in `--target-library` skip
+  re-hashing and probing on incremental waves; rebuilds automatically on target
+  root mismatch and fails fast on invalid schema/JSON or in-library cache paths.
 
 ## Backlog / Future Feature Requests
 
-- [ ] **FR-05: Cached target library index for fast incremental `analyze`** —
-  Allow `music_organizer analyze` to reuse a prior target catalog/cache (stored
-  outside the library) keyed by `(rel_path, size_bytes, mtime)` so unchanged
-  files in `--target-library` skip re-hashing on incremental waves, with an
-  opt-in `--verify-target-hashes` flag to force full re-hashing.
 - [ ] **FR-06: One-command `import` workflow for routine purchases** — Add a
   convenience `music_organizer import` subcommand (`--source`, `--target-root`,
   `--work-dir`, `--apply`) that chains Stages 1–3 into a timestamped subfolder
