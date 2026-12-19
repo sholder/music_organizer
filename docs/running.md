@@ -1,5 +1,76 @@
 # Running & Development
 
+## Installation (macOS Homebrew)
+
+For non-developer users or routine installs without a Rust toolchain, install
+the prebuilt binary from your custom Homebrew tap once a release is published:
+
+```bash
+# First-time install
+brew install <tap>/music_organizer
+
+# Upgrade to the latest release
+brew update && brew upgrade music_organizer
+```
+
+### Cutting a Release (Maintainers)
+
+Releases are built automatically by
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) whenever a
+`v*.*.*` tag is pushed:
+
+1. Update `version` in [`Cargo.toml`](../Cargo.toml) (and run `cargo check` so
+   `Cargo.lock` matches).
+
+1. Commit the version bump, then tag and push:
+
+   ```bash
+   git tag v0.1.0
+   git push origin main --tags
+   ```
+
+1. The workflow builds `aarch64-apple-darwin` and `x86_64-apple-darwin` release
+   binaries on `macos-latest`, packages `.tar.gz` archives + `.sha256`
+   checksums, renders `music_organizer.rb`, and attaches everything to the
+   GitHub Release.
+
+1. To auto-update your Homebrew tap repository on each tag, configure these
+   GitHub Actions settings on `sholder/music_organizer`:
+
+   - **Variable** `HOMEBREW_TAP_REPO`: e.g. `sholder/homebrew-tap`
+   - **Secret** `HOMEBREW_TAP_TOKEN`: fine-grained PAT with `contents: write` on
+     the tap repo
+   - **Optional variables**: `HOMEBREW_TAP_BRANCH` (default `main`) and
+     `HOMEBREW_TAP_FORMULA_PATH` (default `Formula/music_organizer.rb`)
+
+### Optional macOS Finder Quick Action (No-Terminal Import)
+
+You can wrap `music_organizer import` in a macOS Quick Action (Automator) or
+Shortcut so right-clicking a downloaded album folder runs a preview import:
+
+1. Open **Automator** → **New Document** → **Quick Action**.
+
+1. Set **Workflow receives current** to `folders` in `Finder`.
+
+1. Add a **Run Shell Script** action (`Pass input: as arguments`):
+
+   ```bash
+   TARGET="/Volumes/Music/UnifiedLibrary"
+   WORK="$HOME/music_organizer_work"
+   BIN="/opt/homebrew/bin/music_organizer"
+
+   args=()
+   for f in "$@"; do
+     args+=(--source "$f")
+   done
+
+   "$BIN" import "${args[@]}" --target-root "$TARGET" --work-dir "$WORK"
+   ```
+
+1. Save as **Import to Music Library (Preview)**. Once comfortable, add
+   `--apply` (it still stops cleanly for review on collisions or `_Unsorted/`
+   tracks).
+
 ## Prerequisites
 
 - **Rust Toolchain**: `rustc` and `cargo` (`1.100+`, with `clippy` and
@@ -134,12 +205,31 @@ This copies tagged audio and album art (`cover.jpg`, etc.) into
 and leaves `~/Downloads/music-inbox` read-only so you can delete it after
 verifying the run.
 
-### 2. Quick Single-Album Import (Fast Path Without Re-Hashing the Library)
+### 2. Quick Single-Album Import (`import` Command or Fast Path)
 
-Passing `--target-library` re-hashes every file in the unified library during
-Stage 1. For a single newly purchased album you know is not already in the
-library, you can omit `--target-library` in Stage 1 while still pointing Stage 2
-`--target-root` at `/path/to/UnifiedLibrary`:
+For routine purchases, `music_organizer import` chains Stages 1–3 into a
+timestamped subfolder under `--work-dir`, shares `target_cache.json` across
+runs, defaults to a dry-run preview, and stops cleanly (writing starter
+`overrides.toml`) if collisions or `_Unsorted/` tracks are detected:
+
+```bash
+# Dry-run preview (default)
+just run-release import \
+  --source ~/Downloads/music-inbox \
+  --target-root /path/to/UnifiedLibrary \
+  --work-dir ./work
+
+# Apply once preview is clean
+just run-release import \
+  --source ~/Downloads/music-inbox \
+  --target-root /path/to/UnifiedLibrary \
+  --work-dir ./work \
+  --apply
+```
+
+Alternatively, passing `--target-library` re-hashes only new or changed files
+when paired with `--target-cache`. If you omit `--target-library` in Stage 1
+while still pointing Stage 2 `--target-root` at `/path/to/UnifiedLibrary`:
 
 - Stage 1 only hashes the new staging folder and finishes in milliseconds.
 - Stage 3 pre-flight still refuses to overwrite any existing file whose hash

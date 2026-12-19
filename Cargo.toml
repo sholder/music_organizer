@@ -2,6 +2,9 @@
 name = "music_organizer"
 version = "0.1.0"
 edition = "2024"
+description = "Consolidate Google Takeout YouTube Music exports and album libraries into a unified <Artist>/<Album>/ library"
+license = "MIT"
+repository = "https://github.com/sholder/music_organizer"
 
 [dependencies]
 blake3 = "1.8.9"

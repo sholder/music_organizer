@@ -2,8 +2,8 @@
 
 ## Project Status
 
-- **Active Phase**: All planned phases complete (Phases 0–6 & Stage 2 Usability
-  FRs `FR-01`–`FR-06`)
+- **Active Phase**: All planned phases complete (Phases 0–6 & FRs
+  `FR-01`–`FR-06`, `FR-11`)
 - **Unit Tests**: `138 passed; 0 failed` (`src/lib.rs`), plus
   `28 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`, `tests/stage3_execute.rs`,
@@ -83,6 +83,13 @@
   `<work-dir>/target_cache.json`. Defaults to a dry-run preview and stops
   cleanly (writing a starter `overrides.toml`) when collisions or `_Unsorted/`
   tracks are detected.
+- [x] **FR-11: Prebuilt release packaging & custom Homebrew tap distribution** —
+  Added MIT `LICENSE`, `Cargo.toml` package metadata, GitHub Actions release
+  workflow (`.github/workflows/release.yml`) building `aarch64-apple-darwin` and
+  `x86_64-apple-darwin` tarballs with `.sha256` checksums and a rendered
+  `music_organizer.rb` formula (with optional automated tap push via
+  `HOMEBREW_TAP_REPO` / `HOMEBREW_TAP_TOKEN`), plus Homebrew install and Finder
+  Quick Action docs.
 
 ## Backlog / Future Feature Requests
 
@@ -105,10 +112,3 @@
   tracks (missing only track number or title) from `--init-overrides` by default
   so starter files contain only `_Unsorted/`, collisions, and ambiguous playlist
   matches, with an opt-in `--include-placed-overrides` flag for the full output.
-- [ ] **FR-11: Prebuilt release packaging & custom Homebrew tap distribution** —
-  Add an automated tagged release workflow (GitHub Actions or `cargo-dist`)
-  producing prebuilt standalone macOS (`aarch64`/`x86_64` or universal) binaries
-  with SHA-256 checksums, publish/update a formula for a custom Homebrew tap
-  (`brew install <tap>/music_organizer`), and document zero-build installation
-  plus an optional macOS Finder Quick Action / Shortcut wrapper for
-  non-developer users.

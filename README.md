@@ -31,5 +31,22 @@ Docker Sandbox workflows.
   responsibilities.
 - [Current Work](docs/current_work.md): Project status, completed milestones,
   and unit/integration test counts.
-- [Running & Development](docs/running.md): Prerequisites, CLI usage examples,
-  `just` recipes, and Docker Sandbox (`sbx`) usage.
+- [Running & Development](docs/running.md): Prerequisites, Homebrew install, CLI
+  usage examples, `just` recipes, and Docker Sandbox (`sbx`) usage.
+
+## Installation (macOS)
+
+Once a release tag is published and your Homebrew tap is configured:
+
+```bash
+brew install <tap>/music_organizer
+```
+
+See [Running & Development](docs/running.md#installation-macos-homebrew) for
+zero-build installation, release publishing, and optional macOS Finder Quick
+Action setup.
+
+## Safety & License
+
+Always keep a backup of your music library before running `execute` or
+`import --apply`. Licensed under the [MIT License](LICENSE).
