@@ -1,19 +1,6 @@
 # Running & Development
 
-## Installation (macOS Homebrew)
-
-For non-developer users or routine installs without a Rust toolchain, install
-the prebuilt binary from your custom Homebrew tap once a release is published:
-
-```bash
-# First-time install
-brew install sholder/holdertown/music_organizer
-
-# Upgrade to the latest release
-brew update && brew upgrade music_organizer
-```
-
-### Cutting a Release (Maintainers)
+## Cutting a Release (Maintainers)
 
 Releases are built automatically by
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) whenever a
@@ -43,7 +30,7 @@ Releases are built automatically by
    - **Optional variables**: `HOMEBREW_TAP_BRANCH` (default `main`) and
      `HOMEBREW_TAP_FORMULA_PATH` (default `Formula/music_organizer.rb`)
 
-### Optional macOS Finder Quick Action (No-Terminal Import)
+## Optional macOS Finder Quick Action (No-Terminal Import)
 
 You can wrap `music_organizer import` in a macOS Quick Action (Automator) or
 Shortcut so right-clicking a downloaded album folder runs a preview import:
