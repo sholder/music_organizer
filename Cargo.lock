@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "music_organizer"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "blake3",
  "chrono",
