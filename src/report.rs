@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,111 +10,215 @@ use crate::domain::execution::{
 };
 use crate::domain::ids::{ContentHash, SourceRootId, VideoId};
 use crate::domain::plan::{
-    CollisionReason, CopyKind, InferenceSource, InferredSuggestions, MigrationPlan,
+    CollisionReason, CopyKind, InferenceSource, InferredField, InferredSuggestions, MigrationPlan,
 };
 use crate::domain::source::SourceRole;
 use crate::domain::time::Timestamp;
 
+/// Column alignment used by [`MdWriter::table`] to emit `---` or `---:` separators.
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Right,
+}
+
+/// Lightweight Markdown builder that keeps headings, key-value bullets, and
+/// GFM tables consistent across the Stage 1–3 reports.
+///
+/// Block helpers ([`Self::heading`], [`Self::paragraph`], [`Self::table`],
+/// [`Self::table_or_empty`]) emit a trailing blank line automatically, so
+/// callers only need [`Self::blank_line`] after a run of [`Self::bullet`] lines.
+///
+/// Use [`Self::finish`] to output the completed string when the report is done.
+struct MdWriter(String);
+
+impl MdWriter {
+    fn new() -> Self {
+        Self(String::new())
+    }
+
+    fn finish(self) -> String {
+        self.0
+    }
+
+    /// Writes an ATX heading (e.g., `heading(2, "Summary")` -> `## Summary\n\n`).
+    fn heading(&mut self, level: usize, title: &str) {
+        let hashes = "#".repeat(level);
+        let _ = writeln!(self.0, "{hashes} {title}\n");
+    }
+
+    /// Writes a single `- **Label**: value` line without a trailing blank line.
+    fn bullet(&mut self, label: &str, value: impl Display) {
+        let _ = writeln!(self.0, "- **{label}**: {value}");
+    }
+
+    fn blank_line(&mut self) {
+        self.0.push('\n');
+    }
+
+    /// Writes a paragraph of text followed by a blank line.
+    fn paragraph(&mut self, text: &str) {
+        let _ = writeln!(self.0, "{text}\n");
+    }
+
+    /// Writes a GFM table with header, alignment separator, rows, and a trailing blank line.
+    ///
+    /// Asserts in debug builds that every row matches `columns.len()`.
+    fn table(&mut self, columns: &[(&str, Align)], rows: &[Vec<String>]) {
+        self.0.push('|');
+        for (header, _) in columns {
+            let _ = write!(self.0, " {header} |");
+        }
+        self.0.push('\n');
+
+        self.0.push('|');
+        for (_, align) in columns {
+            let sep = match align {
+                Align::Left => "---",
+                Align::Right => "---:",
+            };
+            let _ = write!(self.0, " {sep} |");
+        }
+        self.0.push('\n');
+
+        for row in rows {
+            debug_assert_eq!(
+                row.len(),
+                columns.len(),
+                "markdown table row column count must match header"
+            );
+            self.0.push('|');
+            for cell in row {
+                let _ = write!(self.0, " {cell} |");
+            }
+            self.0.push('\n');
+        }
+        self.0.push('\n');
+    }
+
+    /// Writes [`Self::table`] when `rows` is non-empty, or `empty_msg` as a paragraph otherwise.
+    fn table_or_empty(&mut self, columns: &[(&str, Align)], rows: &[Vec<String>], empty_msg: &str) {
+        if rows.is_empty() {
+            self.paragraph(empty_msg);
+        } else {
+            self.table(columns, rows);
+        }
+    }
+}
+
 /// Renders a deterministic, human-readable Markdown summary report for Stage 1
 /// (`analysis_report.md`).
 pub fn render_analysis_report(catalog: &AnalysisCatalog) -> String {
-    let mut out = String::new();
+    let mut md = MdWriter::new();
 
-    let _ = writeln!(out, "# Stage 1 Analysis Report\n");
-    let _ = writeln!(out, "- **Generated At**: `{}`", catalog.created_at);
-    let _ = writeln!(out, "- **Schema Version**: `{}`", catalog.schema_version);
-    let _ = writeln!(out, "- **Roots Scanned**: `{}`", catalog.roots.len());
-    let _ = writeln!(
-        out,
-        "- **Audio Files**: `{}` ({})",
-        catalog.audio_files.len(),
-        format_bytes(catalog.audio_files.iter().map(|f| f.size_bytes).sum())
+    md.heading(1, "Stage 1 Analysis Report");
+    md.bullet("Generated At", format!("`{}`", catalog.created_at));
+    md.bullet("Schema Version", format!("`{}`", catalog.schema_version));
+    md.bullet("Roots Scanned", format!("`{}`", catalog.roots.len()));
+    md.bullet(
+        "Audio Files",
+        format!(
+            "`{}` ({})",
+            catalog.audio_files.len(),
+            format_bytes(catalog.audio_files.iter().map(|f| f.size_bytes).sum())
+        ),
     );
-    let _ = writeln!(
-        out,
-        "- **Album Art Files**: `{}` ({})",
-        catalog.album_art.len(),
-        format_bytes(catalog.album_art.iter().map(|f| f.size_bytes).sum())
+    md.bullet(
+        "Album Art Files",
+        format!(
+            "`{}` ({})",
+            catalog.album_art.len(),
+            format_bytes(catalog.album_art.iter().map(|f| f.size_bytes).sum())
+        ),
     );
-    let _ = writeln!(out, "- **Playlists**: `{}`", catalog.playlists.len());
-    let _ = writeln!(out, "- **Errors & Warnings**: `{}`\n", catalog.errors.len());
+    md.bullet("Playlists", format!("`{}`", catalog.playlists.len()));
+    md.bullet("Errors & Warnings", format!("`{}`", catalog.errors.len()));
+    md.blank_line();
 
     // 1. Source Roots
-    let _ = writeln!(out, "## Source Roots\n");
-    if catalog.roots.is_empty() {
-        let _ = writeln!(out, "No source roots scanned.\n");
-    } else {
-        let mut audio_counts: BTreeMap<&SourceRootId, (u64, u64)> = BTreeMap::new();
-        for f in &catalog.audio_files {
-            let entry = audio_counts.entry(&f.root_id).or_default();
-            entry.0 += 1;
-            entry.1 += f.size_bytes;
-        }
-        let mut art_counts: BTreeMap<&SourceRootId, u64> = BTreeMap::new();
-        for f in &catalog.album_art {
-            *art_counts.entry(&f.root_id).or_default() += 1;
-        }
-        let mut playlist_counts: BTreeMap<&SourceRootId, u64> = BTreeMap::new();
-        for p in &catalog.playlists {
-            *playlist_counts.entry(&p.root_id).or_default() += 1;
-        }
-
-        let _ = writeln!(
-            out,
-            "| Root ID | Role | Path | Audio Files | Album Art | Playlists | Audio Size |"
-        );
-        let _ = writeln!(out, "| --- | --- | --- | ---: | ---: | ---: | ---: |");
-        for root in &catalog.roots {
+    md.heading(2, "Source Roots");
+    let mut audio_counts: BTreeMap<&SourceRootId, (u64, u64)> = BTreeMap::new();
+    for f in &catalog.audio_files {
+        let entry = audio_counts.entry(&f.root_id).or_default();
+        entry.0 += 1;
+        entry.1 += f.size_bytes;
+    }
+    let mut art_counts: BTreeMap<&SourceRootId, u64> = BTreeMap::new();
+    for f in &catalog.album_art {
+        *art_counts.entry(&f.root_id).or_default() += 1;
+    }
+    let mut playlist_counts: BTreeMap<&SourceRootId, u64> = BTreeMap::new();
+    for p in &catalog.playlists {
+        *playlist_counts.entry(&p.root_id).or_default() += 1;
+    }
+    let root_rows: Vec<Vec<String>> = catalog
+        .roots
+        .iter()
+        .map(|root| {
             let (audio_count, audio_bytes) = audio_counts.get(&root.id).copied().unwrap_or((0, 0));
             let art_count = art_counts.get(&root.id).copied().unwrap_or(0);
             let pl_count = playlist_counts.get(&root.id).copied().unwrap_or(0);
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {} | {} |",
+            vec![
                 format_md_code_cell(root.id.as_str()),
-                format_role(root.role),
+                format_role(root.role).to_string(),
                 format_md_code_cell(&root.root_path.display().to_string()),
-                audio_count,
-                art_count,
-                pl_count,
-                format_bytes(audio_bytes)
-            );
-        }
-        let _ = writeln!(out);
-    }
+                audio_count.to_string(),
+                art_count.to_string(),
+                pl_count.to_string(),
+                format_bytes(audio_bytes),
+            ]
+        })
+        .collect();
+    md.table_or_empty(
+        &[
+            ("Root ID", Align::Left),
+            ("Role", Align::Left),
+            ("Path", Align::Left),
+            ("Audio Files", Align::Right),
+            ("Album Art", Align::Right),
+            ("Playlists", Align::Right),
+            ("Audio Size", Align::Right),
+        ],
+        &root_rows,
+        "No source roots scanned.",
+    );
 
     // 2. Audio Formats
-    let _ = writeln!(out, "## Audio Formats\n");
-    if catalog.audio_files.is_empty() {
-        let _ = writeln!(out, "No audio files discovered.\n");
-    } else {
-        let mut by_format: BTreeMap<AudioFormat, (u64, u64)> = BTreeMap::new();
-        for file in &catalog.audio_files {
-            let entry = by_format.entry(file.properties.format).or_default();
-            entry.0 += 1;
-            entry.1 += file.size_bytes;
-        }
-        let _ = writeln!(out, "| Format | Quality Tier | Files | Total Size |");
-        let _ = writeln!(out, "| --- | --- | ---: | ---: |");
-        for (format, (count, bytes)) in by_format {
+    md.heading(2, "Audio Formats");
+    let mut by_format: BTreeMap<AudioFormat, (u64, u64)> = BTreeMap::new();
+    for file in &catalog.audio_files {
+        let entry = by_format.entry(file.properties.format).or_default();
+        entry.0 += 1;
+        entry.1 += file.size_bytes;
+    }
+    let format_rows: Vec<Vec<String>> = by_format
+        .into_iter()
+        .map(|(format, (count, bytes))| {
             let tier = match format.quality_tier() {
                 QualityTier::Lossless => "lossless",
                 QualityTier::Lossy => "lossy",
             };
-            let _ = writeln!(
-                out,
-                "| `{}` | {} | {} | {} |",
-                format,
-                tier,
-                count,
-                format_bytes(bytes)
-            );
-        }
-        let _ = writeln!(out);
-    }
+            vec![
+                format!("`{format}`"),
+                tier.to_string(),
+                count.to_string(),
+                format_bytes(bytes),
+            ]
+        })
+        .collect();
+    md.table_or_empty(
+        &[
+            ("Format", Align::Left),
+            ("Quality Tier", Align::Left),
+            ("Files", Align::Right),
+            ("Total Size", Align::Right),
+        ],
+        &format_rows,
+        "No audio files discovered.",
+    );
 
     // 3. Exact Duplicates
-    let _ = writeln!(out, "## Exact Duplicates\n");
+    md.heading(2, "Exact Duplicates");
     let mut by_hash: BTreeMap<ContentHash, (u64, u64)> = BTreeMap::new();
     for file in &catalog.audio_files {
         let entry = by_hash
@@ -134,22 +238,15 @@ pub fn render_analysis_report(catalog: &AnalysisCatalog) -> String {
             redundant_bytes = redundant_bytes.saturating_add(extras.saturating_mul(size_bytes));
         }
     }
-    let _ = writeln!(
-        out,
-        "- **Total Audio Files**: {}",
-        catalog.audio_files.len()
-    );
-    let _ = writeln!(out, "- **Unique Content Hashes**: {unique_hashes}");
-    let _ = writeln!(out, "- **Duplicate Hash Groups**: {duplicate_groups}");
-    let _ = writeln!(out, "- **Redundant Duplicate Files**: {redundant_files}");
-    let _ = writeln!(
-        out,
-        "- **Reclaimable Duplicate Size**: {}\n",
-        format_bytes(redundant_bytes)
-    );
+    md.bullet("Total Audio Files", catalog.audio_files.len());
+    md.bullet("Unique Content Hashes", unique_hashes);
+    md.bullet("Duplicate Hash Groups", duplicate_groups);
+    md.bullet("Redundant Duplicate Files", redundant_files);
+    md.bullet("Reclaimable Duplicate Size", format_bytes(redundant_bytes));
+    md.blank_line();
 
     // 4. Tag Completeness
-    let _ = writeln!(out, "## Tag Completeness\n");
+    md.heading(2, "Tag Completeness");
     let mut complete_tags: u64 = 0;
     let mut missing_artist: u64 = 0;
     let mut missing_album: u64 = 0;
@@ -174,15 +271,16 @@ pub fn render_analysis_report(catalog: &AnalysisCatalog) -> String {
             compilations += 1;
         }
     }
-    let _ = writeln!(out, "- **Complete Core Tags**: {complete_tags}");
-    let _ = writeln!(out, "- **Missing Artist**: {missing_artist}");
-    let _ = writeln!(out, "- **Missing Album**: {missing_album}");
-    let _ = writeln!(out, "- **Missing Title**: {missing_title}");
-    let _ = writeln!(out, "- **Missing Track Number**: {missing_track}");
-    let _ = writeln!(out, "- **Compilation-Flagged Tracks**: {compilations}\n");
+    md.bullet("Complete Core Tags", complete_tags);
+    md.bullet("Missing Artist", missing_artist);
+    md.bullet("Missing Album", missing_album);
+    md.bullet("Missing Title", missing_title);
+    md.bullet("Missing Track Number", missing_track);
+    md.bullet("Compilation-Flagged Tracks", compilations);
+    md.blank_line();
 
     // 5. Playlists & Offline Video ID Coverage
-    let _ = writeln!(out, "## Playlists & Offline Video ID Coverage\n");
+    md.heading(2, "Playlists & Offline Video ID Coverage");
     let total_playlist_entries: usize = catalog.playlists.iter().map(|p| p.entries.len()).sum();
     let distinct_playlist_vids: BTreeSet<&VideoId> = catalog
         .playlists
@@ -208,73 +306,79 @@ pub fn render_analysis_report(catalog: &AnalysisCatalog) -> String {
         )
     };
 
-    let _ = writeln!(out, "- **Playlist CSVs**: {}", catalog.playlists.len());
-    let _ = writeln!(
-        out,
-        "- **Total Playlist Entries**: {total_playlist_entries}"
-    );
-    let _ = writeln!(
-        out,
-        "- **Distinct Playlist Video IDs**: {}",
-        distinct_playlist_vids.len()
-    );
-    let _ = writeln!(
-        out,
-        "- **Companion Metadata Rows**: {}",
-        catalog.takeout_metadata.len()
-    );
-    let _ = writeln!(out, "- **Offline Video ID Coverage**: {coverage_display}\n");
+    md.bullet("Playlist CSVs", catalog.playlists.len());
+    md.bullet("Total Playlist Entries", total_playlist_entries);
+    md.bullet("Distinct Playlist Video IDs", distinct_playlist_vids.len());
+    md.bullet("Companion Metadata Rows", catalog.takeout_metadata.len());
+    md.bullet("Offline Video ID Coverage", coverage_display);
+    md.blank_line();
 
     // 6. Ignored / Boilerplate Files
-    let _ = writeln!(out, "## Ignored / Boilerplate Files\n");
-    let _ = writeln!(
-        out,
-        "- **Total Ignored Files**: {} ({})\n",
-        catalog.ignored_summary.total_files,
-        format_bytes(catalog.ignored_summary.total_bytes)
+    md.heading(2, "Ignored / Boilerplate Files");
+    md.bullet(
+        "Total Ignored Files",
+        format!(
+            "{} ({})",
+            catalog.ignored_summary.total_files,
+            format_bytes(catalog.ignored_summary.total_bytes)
+        ),
     );
+    md.blank_line();
     if !catalog.ignored_summary.by_extension.is_empty() {
-        let _ = writeln!(out, "| Extension | Files | Total Size |");
-        let _ = writeln!(out, "| --- | ---: | ---: |");
-        for (ext, stats) in &catalog.ignored_summary.by_extension {
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} |",
-                format_md_code_cell(ext),
-                stats.file_count,
-                format_bytes(stats.total_bytes)
-            );
-        }
-        let _ = writeln!(out);
+        let ignored_rows: Vec<Vec<String>> = catalog
+            .ignored_summary
+            .by_extension
+            .iter()
+            .map(|(ext, stats)| {
+                vec![
+                    format_md_code_cell(ext),
+                    stats.file_count.to_string(),
+                    format_bytes(stats.total_bytes),
+                ]
+            })
+            .collect();
+        md.table(
+            &[
+                ("Extension", Align::Left),
+                ("Files", Align::Right),
+                ("Total Size", Align::Right),
+            ],
+            &ignored_rows,
+        );
     }
 
     // 7. Errors & Warnings
-    let _ = writeln!(out, "## Errors & Warnings\n");
-    if catalog.errors.is_empty() {
-        let _ = writeln!(out, "None.\n");
-    } else {
-        let _ = writeln!(out, "| Root ID | Kind | Path | Message |");
-        let _ = writeln!(out, "| --- | --- | --- | --- |");
-        for err in &catalog.errors {
-            let _ = writeln!(
-                out,
-                "| {} | `{}` | {} | {} |",
+    md.heading(2, "Errors & Warnings");
+    let error_rows: Vec<Vec<String>> = catalog
+        .errors
+        .iter()
+        .map(|err| {
+            vec![
                 format_md_code_cell(err.root_id.as_str()),
-                format_error_kind(err.kind),
+                format!("`{}`", format_error_kind(err.kind)),
                 format_md_code_cell(err.rel_path.as_str()),
-                escape_md_cell(&err.message)
-            );
-        }
-        let _ = writeln!(out);
-    }
+                escape_md_cell(&err.message),
+            ]
+        })
+        .collect();
+    md.table_or_empty(
+        &[
+            ("Root ID", Align::Left),
+            ("Kind", Align::Left),
+            ("Path", Align::Left),
+            ("Message", Align::Left),
+        ],
+        &error_rows,
+        "None.",
+    );
 
-    out
+    md.finish()
 }
 
 /// Renders a deterministic, human-readable Markdown summary and anomaly report
 /// for Stage 2 (`plan_report.md`).
 pub fn render_plan_report(plan: &MigrationPlan) -> String {
-    let mut out = String::new();
+    let mut md = MdWriter::new();
     let audio_ops = plan
         .copy_operations
         .iter()
@@ -286,74 +390,66 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
         .filter(|op| op.kind == CopyKind::AlbumArt)
         .count();
 
-    let _ = writeln!(out, "# Stage 2 Migration Plan Report\n");
-    let _ = writeln!(out, "- **Generated At**: `{}`", plan.created_at);
-    let _ = writeln!(
-        out,
-        "- **Analysis Catalog Timestamp**: `{}`",
-        plan.analysis_created_at
+    md.heading(1, "Stage 2 Migration Plan Report");
+    md.bullet("Generated At", format!("`{}`", plan.created_at));
+    md.bullet(
+        "Analysis Catalog Timestamp",
+        format!("`{}`", plan.analysis_created_at),
     );
-    let _ = writeln!(
-        out,
-        "- **Target Root**: {}",
-        format_md_code_cell(&plan.target_root.display().to_string())
+    md.bullet(
+        "Target Root",
+        format_md_code_cell(&plan.target_root.display().to_string()),
     );
-    let _ = writeln!(
-        out,
-        "- **Files to Copy**: `{}` (`{audio_ops}` audio, `{art_ops}` album art)",
-        plan.summary.total_files_to_copy
+    md.bullet(
+        "Files to Copy",
+        format!(
+            "`{}` (`{audio_ops}` audio, `{art_ops}` album art)",
+            plan.summary.total_files_to_copy
+        ),
     );
     if plan.summary.quality_upgrades_count > 0 {
-        let _ = writeln!(
-            out,
-            "- **Quality Upgrades (Archive-Backed Replacements)**: `{}`",
-            plan.summary.quality_upgrades_count
+        md.bullet(
+            "Quality Upgrades (Archive-Backed Replacements)",
+            format!("`{}`", plan.summary.quality_upgrades_count),
         );
     }
-    let _ = writeln!(
-        out,
-        "- **Required Target Space**: {}",
-        format_bytes(plan.summary.total_bytes_to_copy)
+    md.bullet(
+        "Required Target Space",
+        format_bytes(plan.summary.total_bytes_to_copy),
     );
-    let _ = writeln!(
-        out,
-        "- **Exact Duplicate Files Skipped**: `{}`",
-        plan.summary.exact_duplicate_files_skipped
+    md.bullet(
+        "Exact Duplicate Files Skipped",
+        format!("`{}`", plan.summary.exact_duplicate_files_skipped),
     );
-    let _ = writeln!(
-        out,
-        "- **Already Present in Target**: `{}`",
-        plan.summary.already_in_target_count
+    md.bullet(
+        "Already Present in Target",
+        format!("`{}`", plan.summary.already_in_target_count),
     );
-    let _ = writeln!(
-        out,
-        "- **Non-Identical Collisions**: `{}`",
-        plan.summary.collision_count
+    md.bullet(
+        "Non-Identical Collisions",
+        format!("`{}`", plan.summary.collision_count),
     );
-    let _ = writeln!(
-        out,
-        "- **Missing-Tag Audio Files**: `{}` (`{}` routed to unsorted, `{}` placed via Takeout CSV)",
-        plan.summary.missing_tag_count,
-        plan.summary.unsorted_count,
-        plan.summary.csv_assisted_count
+    md.bullet(
+        "Missing-Tag Audio Files",
+        format!(
+            "`{}` (`{}` routed to unsorted, `{}` placed via Takeout CSV)",
+            plan.summary.missing_tag_count,
+            plan.summary.unsorted_count,
+            plan.summary.csv_assisted_count
+        ),
     );
-    let _ = writeln!(
-        out,
-        "- **Playlists Planned**: `{}`\n",
-        plan.summary.playlists_planned
+    md.bullet(
+        "Playlists Planned",
+        format!("`{}`", plan.summary.playlists_planned),
     );
+    md.blank_line();
 
     // 1. Non-Identical Collisions
-    let _ = writeln!(out, "## Non-Identical Collisions\n");
-    if plan.collisions.is_empty() {
-        let _ = writeln!(out, "None.\n");
-    } else {
-        let _ = writeln!(
-            out,
-            "| Collision ID | Reason | Target Path | Winner | Losers | Status |"
-        );
-        let _ = writeln!(out, "| --- | --- | --- | --- | --- | --- |");
-        for col in &plan.collisions {
+    md.heading(2, "Non-Identical Collisions");
+    let collision_rows: Vec<Vec<String>> = plan
+        .collisions
+        .iter()
+        .map(|col| {
             let reason = match col.reason {
                 CollisionReason::SamePath => "same_path",
                 CollisionReason::CrossFormatTrack => "cross_format_track",
@@ -372,94 +468,108 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
             } else {
                 "automatic"
             };
-            let _ = writeln!(
-                out,
-                "| {} | `{}` | {} | {} | {} | {} |",
+            vec![
                 format_md_code_cell(col.collision_id.as_str()),
-                reason,
+                format!("`{reason}`"),
                 format_md_code_cell(col.target_rel_path.as_str()),
                 escape_md_cell(&winner_desc),
                 escape_md_cell(&losers_desc),
-                status
-            );
-        }
-        let _ = writeln!(out);
-    }
+                status.to_string(),
+            ]
+        })
+        .collect();
+    md.table_or_empty(
+        &[
+            ("Collision ID", Align::Left),
+            ("Reason", Align::Left),
+            ("Target Path", Align::Left),
+            ("Winner", Align::Left),
+            ("Losers", Align::Left),
+            ("Status", Align::Left),
+        ],
+        &collision_rows,
+        "None.",
+    );
 
     // 2. Split-Compilation Advisories
-    let _ = writeln!(out, "## Split-Compilation Advisories\n");
-    if plan.split_compilation_advisories.is_empty() {
-        let _ = writeln!(out, "None.\n");
-    } else {
-        let _ = writeln!(
-            out,
-            "| Source Album Folder | Tracks | Resolved Artists | Recommendation |"
-        );
-        let _ = writeln!(out, "| --- | ---: | --- | --- |");
-        for adv in &plan.split_compilation_advisories {
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | Consider `album_artist` or `is_compilation = true` override |",
+    md.heading(2, "Split-Compilation Advisories");
+    let advisory_rows: Vec<Vec<String>> = plan
+        .split_compilation_advisories
+        .iter()
+        .map(|adv| {
+            vec![
                 format_md_code_cell(&adv.source_album_folder),
-                adv.track_count,
-                escape_md_cell(&adv.resolved_artists.join(", "))
-            );
-        }
-        let _ = writeln!(out);
-    }
+                adv.track_count.to_string(),
+                escape_md_cell(&adv.resolved_artists.join(", ")),
+                "Consider `album_artist` or `is_compilation = true` override".to_string(),
+            ]
+        })
+        .collect();
+    md.table_or_empty(
+        &[
+            ("Source Album Folder", Align::Left),
+            ("Tracks", Align::Right),
+            ("Resolved Artists", Align::Left),
+            ("Recommendation", Align::Left),
+        ],
+        &advisory_rows,
+        "None.",
+    );
 
     // 3. Missing-Tag Files & Inferred Suggestions
-    let _ = writeln!(out, "## Missing-Tag Files & Inferred Suggestions\n");
+    md.heading(2, "Missing-Tag Files & Inferred Suggestions");
     if plan.missing_tag_records.is_empty() {
-        let _ = writeln!(out, "None.\n");
+        md.paragraph("None.");
     } else {
         let (unsorted_records, placed_records): (Vec<_>, Vec<_>) = plan
             .missing_tag_records
             .iter()
             .partition(|rec| rec.routed_to_unsorted);
 
-        let _ = writeln!(out, "### Routed to Unsorted (Missing Artist or Album)\n");
-        render_missing_tag_table(&mut out, &unsorted_records);
+        md.heading(3, "Routed to Unsorted (Missing Artist or Album)");
+        render_missing_tag_table(&mut md, &unsorted_records);
 
-        let _ = writeln!(out, "### Placed Tracks with Incomplete Embedded Tags\n");
-        render_missing_tag_table(&mut out, &placed_records);
+        md.heading(3, "Placed Tracks with Incomplete Embedded Tags");
+        render_missing_tag_table(&mut md, &placed_records);
     }
 
     // 4. Playlist Match Summary
-    let _ = writeln!(out, "## Playlists\n");
+    md.heading(2, "Playlists");
     if plan.playlists.is_empty() {
-        let _ = writeln!(out, "No playlists planned.\n");
+        md.paragraph("No playlists planned.");
     } else {
-        let _ = writeln!(
-            out,
-            "| Playlist | Output Path | Matched | Unmatched | Unresolved IDs | Ambiguous |"
-        );
-        let _ = writeln!(out, "| --- | --- | ---: | ---: | ---: | ---: |");
-        for pl in &plan.playlists {
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {} |",
-                escape_md_cell(&pl.playlist_name),
-                format_md_code_cell(pl.target_rel_path.as_str()),
-                pl.matched_entries.len(),
-                pl.unmatched_entries.len(),
-                pl.unresolved_video_ids.len(),
-                pl.ambiguous_entries.len()
-            );
-        }
-        let _ = writeln!(out);
-
-        // Actionable playlist anomaly details
-        let has_ambiguous = plan
+        let playlist_rows: Vec<Vec<String>> = plan
             .playlists
             .iter()
-            .any(|p| !p.ambiguous_entries.is_empty());
-        if has_ambiguous {
-            let _ = writeln!(out, "### Ambiguous Playlist Matches\n");
-            let _ = writeln!(out, "| Playlist | Video ID | Track | Candidate Targets |");
-            let _ = writeln!(out, "| --- | --- | --- | --- |");
-            for pl in &plan.playlists {
-                for amb in &pl.ambiguous_entries {
+            .map(|pl| {
+                vec![
+                    escape_md_cell(&pl.playlist_name),
+                    format_md_code_cell(pl.target_rel_path.as_str()),
+                    pl.matched_entries.len().to_string(),
+                    pl.unmatched_entries.len().to_string(),
+                    pl.unresolved_video_ids.len().to_string(),
+                    pl.ambiguous_entries.len().to_string(),
+                ]
+            })
+            .collect();
+        md.table(
+            &[
+                ("Playlist", Align::Left),
+                ("Output Path", Align::Left),
+                ("Matched", Align::Right),
+                ("Unmatched", Align::Right),
+                ("Unresolved IDs", Align::Right),
+                ("Ambiguous", Align::Right),
+            ],
+            &playlist_rows,
+        );
+
+        // Actionable playlist anomaly details
+        let ambiguous_rows: Vec<Vec<String>> = plan
+            .playlists
+            .iter()
+            .flat_map(|pl| {
+                pl.ambiguous_entries.iter().map(move |amb| {
                     let track_label = format!(
                         "{} - {}",
                         amb.artists.first().map(String::as_str).unwrap_or("?"),
@@ -471,17 +581,26 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
                         .map(|c| format_md_code_cell(c.as_str()))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let _ = writeln!(
-                        out,
-                        "| {} | {} | {} | {} |",
+                    vec![
                         escape_md_cell(&pl.playlist_name),
                         format_md_code_cell(amb.video_id.as_str()),
                         escape_md_cell(&track_label),
-                        candidates
-                    );
-                }
-            }
-            let _ = writeln!(out);
+                        candidates,
+                    ]
+                })
+            })
+            .collect();
+        if !ambiguous_rows.is_empty() {
+            md.heading(3, "Ambiguous Playlist Matches");
+            md.table(
+                &[
+                    ("Playlist", Align::Left),
+                    ("Video ID", Align::Left),
+                    ("Track", Align::Left),
+                    ("Candidate Targets", Align::Left),
+                ],
+                &ambiguous_rows,
+            );
         }
 
         let mut distinct_unresolved: BTreeSet<&VideoId> = BTreeSet::new();
@@ -497,62 +616,64 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
             }
         }
         if !distinct_unresolved.is_empty() {
-            let _ = writeln!(out, "### Unresolved Playlist Video IDs\n");
-            let _ = writeln!(
-                out,
-                "- **Distinct Unresolved Video IDs**: `{}` across `{affected_playlists}` playlist(s) (`{unresolved_entries_total}` total entries; likely streaming-only YouTube Music tracks without companion metadata).",
-                distinct_unresolved.len()
+            md.heading(3, "Unresolved Playlist Video IDs");
+            md.bullet(
+                "Distinct Unresolved Video IDs",
+                format!(
+                    "`{}` across `{affected_playlists}` playlist(s) (`{unresolved_entries_total}` total entries; likely streaming-only YouTube Music tracks without companion metadata).",
+                    distinct_unresolved.len()
+                ),
             );
-            let _ = writeln!(
-                out,
-                "- Full per-playlist Video ID lists are preserved in `plan.json`.\n"
-            );
+            md.paragraph("- Full per-playlist Video ID lists are preserved in `plan.json`.");
         }
 
-        let has_unmatched = plan
+        let unmatched_rows: Vec<Vec<String>> = plan
             .playlists
             .iter()
-            .any(|p| !p.unmatched_entries.is_empty());
-        if has_unmatched {
-            let _ = writeln!(out, "### Unmatched Local Playlist Entries\n");
-            let _ = writeln!(out, "| Playlist | Video ID | Artist | Title | Album |");
-            let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
-            for pl in &plan.playlists {
-                for entry in &pl.unmatched_entries {
-                    let _ = writeln!(
-                        out,
-                        "| {} | {} | {} | {} | {} |",
+            .flat_map(|pl| {
+                pl.unmatched_entries.iter().map(move |entry| {
+                    vec![
                         escape_md_cell(&pl.playlist_name),
                         format_md_code_cell(entry.video_id.as_str()),
                         escape_md_cell(entry.artists.first().map(String::as_str).unwrap_or("—")),
                         escape_md_cell(entry.title.as_deref().unwrap_or("—")),
-                        escape_md_cell(entry.album.as_deref().unwrap_or("—"))
-                    );
-                }
-            }
-            let _ = writeln!(out);
+                        escape_md_cell(entry.album.as_deref().unwrap_or("—")),
+                    ]
+                })
+            })
+            .collect();
+        if !unmatched_rows.is_empty() {
+            md.heading(3, "Unmatched Local Playlist Entries");
+            md.table(
+                &[
+                    ("Playlist", Align::Left),
+                    ("Video ID", Align::Left),
+                    ("Artist", Align::Left),
+                    ("Title", Align::Left),
+                    ("Album", Align::Left),
+                ],
+                &unmatched_rows,
+            );
         }
     }
 
     // 5. Exact Duplicates & Already-in-Target Summary
-    let _ = writeln!(out, "## Deduplication & Incremental Target Summary\n");
-    let _ = writeln!(
-        out,
-        "- **Exact Duplicate Groups Collapsed**: {}",
-        plan.skipped_exact_duplicates.len()
+    md.heading(2, "Deduplication & Incremental Target Summary");
+    md.bullet(
+        "Exact Duplicate Groups Collapsed",
+        plan.skipped_exact_duplicates.len(),
     );
-    let _ = writeln!(
-        out,
-        "- **Redundant Copies Skipped**: {}",
-        plan.summary.exact_duplicate_files_skipped
+    md.bullet(
+        "Redundant Copies Skipped",
+        plan.summary.exact_duplicate_files_skipped,
     );
-    let _ = writeln!(
-        out,
-        "- **Files Already Present in Target**: {}\n",
-        plan.summary.already_in_target_count
+    md.bullet(
+        "Files Already Present in Target",
+        plan.summary.already_in_target_count,
     );
+    md.blank_line();
 
-    out
+    md.finish()
 }
 
 /// Renders a deterministic, human-readable Markdown summary report for Stage 3
@@ -565,7 +686,7 @@ pub fn render_execution_report(
     events: &[ExecutionEvent],
     timings: &ExecutionTimings,
 ) -> String {
-    let mut out = String::new();
+    let mut md = MdWriter::new();
 
     let copied_audio = events
         .iter()
@@ -581,147 +702,138 @@ pub fn render_execution_report(
         "execute"
     };
 
-    let _ = writeln!(out, "# Stage 3 Execution Report\n");
-    let _ = writeln!(out, "- **Generated At**: `{generated_at}`");
-    let _ = writeln!(out, "- **Plan Timestamp**: `{plan_created_at}`");
-    let _ = writeln!(
-        out,
-        "- **Target Root**: {}",
-        format_md_code_cell(&target_root.display().to_string())
+    md.heading(1, "Stage 3 Execution Report");
+    md.bullet("Generated At", format!("`{generated_at}`"));
+    md.bullet("Plan Timestamp", format!("`{plan_created_at}`"));
+    md.bullet(
+        "Target Root",
+        format_md_code_cell(&target_root.display().to_string()),
     );
-    let _ = writeln!(out, "- **Mode**: `{mode}`");
-    let _ = writeln!(
-        out,
-        "- **Files Copied & Verified**: `{}` (`{copied_audio}` audio, `{copied_art}` album art)",
-        summary.copied_count
+    md.bullet("Mode", format!("`{mode}`"));
+    md.bullet(
+        "Files Copied & Verified",
+        format!(
+            "`{}` (`{copied_audio}` audio, `{copied_art}` album art)",
+            summary.copied_count
+        ),
     );
     if summary.replaced_count > 0 {
-        let _ = writeln!(
-            out,
-            "- **Quality Upgrades Replaced (Old Archived)**: `{}`",
-            summary.replaced_count
+        md.bullet(
+            "Quality Upgrades Replaced (Old Archived)",
+            format!("`{}`", summary.replaced_count),
         );
     }
-    let _ = writeln!(
-        out,
-        "- **Total Bytes Copied**: {}",
-        format_bytes(summary.total_bytes_copied)
+    md.bullet(
+        "Total Bytes Copied",
+        format_bytes(summary.total_bytes_copied),
     );
-    let _ = writeln!(
-        out,
-        "- **Skipped (Already Verified)**: `{}`",
-        summary.skipped_already_present_count
+    md.bullet(
+        "Skipped (Already Verified)",
+        format!("`{}`", summary.skipped_already_present_count),
     );
-    let _ = writeln!(
-        out,
-        "- **Playlists Written**: `{}`",
-        summary.playlists_written_count
+    md.bullet(
+        "Playlists Written",
+        format!("`{}`", summary.playlists_written_count),
     );
-    let _ = writeln!(out, "- **Failed Operations**: `{}`", summary.failed_count);
-    let _ = writeln!(
-        out,
-        "- **Total Elapsed**: {}\n",
-        format_duration(timings.total)
-    );
+    md.bullet("Failed Operations", format!("`{}`", summary.failed_count));
+    md.bullet("Total Elapsed", format_duration(timings.total));
+    md.blank_line();
 
     // 1. Failed Operations
-    let _ = writeln!(out, "## Failed Operations\n");
-    let failed: Vec<&ExecutionEvent> = events
+    md.heading(2, "Failed Operations");
+    let failed_rows: Vec<Vec<String>> = events
         .iter()
         .filter(|e| e.outcome == ExecutionOutcome::Failed)
-        .collect();
-    if failed.is_empty() {
-        let _ = writeln!(out, "None.\n");
-    } else {
-        let _ = writeln!(out, "| Target Path | Kind | Source Path | Error |");
-        let _ = writeln!(out, "| --- | --- | --- | --- |");
-        for ev in failed {
+        .map(|ev| {
             let src = ev
                 .source_path
                 .as_ref()
                 .map(|p| format_md_code_cell(&p.display().to_string()))
                 .unwrap_or_else(|| "—".to_string());
             let err_msg = ev.error.as_deref().unwrap_or("unknown error");
-            let _ = writeln!(
-                out,
-                "| {} | `{}` | {} | {} |",
+            vec![
                 format_md_code_cell(ev.target_rel_path.as_str()),
-                format_execution_kind(ev.kind),
+                format!("`{}`", format_execution_kind(ev.kind)),
                 src,
-                escape_md_cell(err_msg)
-            );
-        }
-        let _ = writeln!(out);
-    }
+                escape_md_cell(err_msg),
+            ]
+        })
+        .collect();
+    md.table_or_empty(
+        &[
+            ("Target Path", Align::Left),
+            ("Kind", Align::Left),
+            ("Source Path", Align::Left),
+            ("Error", Align::Left),
+        ],
+        &failed_rows,
+        "None.",
+    );
 
     // 2. Playlists Written
-    let _ = writeln!(out, "## Playlists\n");
-    let playlist_events: Vec<&ExecutionEvent> = events
+    md.heading(2, "Playlists");
+    let playlist_rows: Vec<Vec<String>> = events
         .iter()
         .filter(|e| e.kind == ExecutionItemKind::Playlist)
-        .collect();
-    if playlist_events.is_empty() {
-        let _ = writeln!(out, "None.\n");
-    } else {
-        let _ = writeln!(out, "| Playlist Path | Bytes Written | Outcome |");
-        let _ = writeln!(out, "| --- | ---: | --- |");
-        for ev in playlist_events {
+        .map(|ev| {
             let bytes = ev
                 .bytes_written
                 .map(format_bytes)
                 .unwrap_or_else(|| "—".to_string());
-            let _ = writeln!(
-                out,
-                "| {} | {} | `{}` |",
+            vec![
                 format_md_code_cell(ev.target_rel_path.as_str()),
                 bytes,
-                format_execution_outcome(ev.outcome)
-            );
-        }
-        let _ = writeln!(out);
-    }
+                format!("`{}`", format_execution_outcome(ev.outcome)),
+            ]
+        })
+        .collect();
+    md.table_or_empty(
+        &[
+            ("Playlist Path", Align::Left),
+            ("Bytes Written", Align::Right),
+            ("Outcome", Align::Left),
+        ],
+        &playlist_rows,
+        "None.",
+    );
 
     // 3. Verification Summary
-    let _ = writeln!(out, "## Integrity & Resume Summary\n");
-    let _ = writeln!(out, "- **Verified New Copies**: {}", summary.copied_count);
-    let _ = writeln!(
-        out,
-        "- **Skipped Already-Verified Files**: {}",
-        summary.skipped_already_present_count
+    md.heading(2, "Integrity & Resume Summary");
+    md.bullet("Verified New Copies", summary.copied_count);
+    md.bullet(
+        "Skipped Already-Verified Files",
+        summary.skipped_already_present_count,
     );
-    let _ = writeln!(
-        out,
-        "- **Playlists Generated**: {}",
-        summary.playlists_written_count
-    );
-    let _ = writeln!(out, "- **Failures**: {}\n", summary.failed_count);
+    md.bullet("Playlists Generated", summary.playlists_written_count);
+    md.bullet("Failures", summary.failed_count);
+    md.blank_line();
 
     // 4. Phase Timings
-    let _ = writeln!(out, "## Stage Timings\n");
-    let _ = writeln!(out, "| Phase | Duration |");
-    let _ = writeln!(out, "| --- | ---: |");
-    let _ = writeln!(
-        out,
-        "| Pre-Flight Verification | {} |",
-        format_duration(timings.preflight)
-    );
-    let _ = writeln!(
-        out,
-        "| File Copies & Verification | {} |",
-        format_duration(timings.copy_files)
-    );
-    let _ = writeln!(
-        out,
-        "| Playlist Generation | {} |",
-        format_duration(timings.write_playlists)
-    );
-    let _ = writeln!(
-        out,
-        "| **Total** | **{}** |\n",
-        format_duration(timings.total)
+    md.heading(2, "Stage Timings");
+    let timing_rows = vec![
+        vec![
+            "Pre-Flight Verification".to_string(),
+            format_duration(timings.preflight),
+        ],
+        vec![
+            "File Copies & Verification".to_string(),
+            format_duration(timings.copy_files),
+        ],
+        vec![
+            "Playlist Generation".to_string(),
+            format_duration(timings.write_playlists),
+        ],
+        vec![
+            "**Total**".to_string(),
+            format!("**{}**", format_duration(timings.total)),
+        ],
+    ];
+    md.table(
+        &[("Phase", Align::Left), ("Duration", Align::Right)],
+        &timing_rows,
     );
 
-    out
+    md.finish()
 }
 
 fn format_execution_kind(kind: ExecutionItemKind) -> &'static str {
@@ -742,52 +854,53 @@ fn format_execution_outcome(outcome: ExecutionOutcome) -> &'static str {
     }
 }
 
-fn render_missing_tag_table(out: &mut String, records: &[&crate::domain::plan::MissingTagRecord]) {
-    if records.is_empty() {
-        let _ = writeln!(out, "None.\n");
-        return;
-    }
-
-    let _ = writeln!(
-        out,
-        "| Source Path | Missing Fields | Inferred Suggestions | Planned Target | Placement |"
+fn render_missing_tag_table(md: &mut MdWriter, records: &[&crate::domain::plan::MissingTagRecord]) {
+    let rows: Vec<Vec<String>> = records
+        .iter()
+        .map(|rec| {
+            let missing_str = rec
+                .missing_fields
+                .iter()
+                .map(|f| match f {
+                    CoreTagField::Artist => "artist",
+                    CoreTagField::Album => "album",
+                    CoreTagField::Title => "title",
+                    CoreTagField::TrackNumber => "track_number",
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suggestion_str = format_inferred_suggestions(&rec.inferred_suggestions);
+            let placement = if rec.routed_to_unsorted {
+                "unsorted"
+            } else if rec.override_applied && rec.csv_assisted {
+                "overridden + csv"
+            } else if rec.override_applied {
+                "overridden"
+            } else if rec.csv_assisted {
+                "placed (csv)"
+            } else {
+                "placed"
+            };
+            vec![
+                format_md_code_cell(&rec.source_path.display().to_string()),
+                missing_str,
+                escape_md_cell(&suggestion_str),
+                format_md_code_cell(rec.planned_target_rel.as_str()),
+                placement.to_string(),
+            ]
+        })
+        .collect();
+    md.table_or_empty(
+        &[
+            ("Source Path", Align::Left),
+            ("Missing Fields", Align::Left),
+            ("Inferred Suggestions", Align::Left),
+            ("Planned Target", Align::Left),
+            ("Placement", Align::Left),
+        ],
+        &rows,
+        "None.",
     );
-    let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
-    for rec in records {
-        let missing_str = rec
-            .missing_fields
-            .iter()
-            .map(|f| match f {
-                CoreTagField::Artist => "artist",
-                CoreTagField::Album => "album",
-                CoreTagField::Title => "title",
-                CoreTagField::TrackNumber => "track_number",
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let suggestion_str = format_inferred_suggestions(&rec.inferred_suggestions);
-        let placement = if rec.routed_to_unsorted {
-            "unsorted"
-        } else if rec.override_applied && rec.csv_assisted {
-            "overridden + csv"
-        } else if rec.override_applied {
-            "overridden"
-        } else if rec.csv_assisted {
-            "placed (csv)"
-        } else {
-            "placed"
-        };
-        let _ = writeln!(
-            out,
-            "| {} | {} | {} | {} | {} |",
-            format_md_code_cell(&rec.source_path.display().to_string()),
-            missing_str,
-            escape_md_cell(&suggestion_str),
-            format_md_code_cell(rec.planned_target_rel.as_str()),
-            placement
-        );
-    }
-    let _ = writeln!(out);
 }
 
 fn format_collision_candidate(cand: &crate::domain::plan::CollisionCandidate) -> String {
@@ -809,50 +922,28 @@ fn format_collision_candidate(cand: &crate::domain::plan::CollisionCandidate) ->
     )
 }
 
+fn push_suggestion<T: Display>(
+    parts: &mut Vec<String>,
+    label: &str,
+    field: Option<&InferredField<T>>,
+) {
+    if let Some(f) = field {
+        parts.push(format!(
+            "{label}={} ({})",
+            f.value,
+            format_inference_source(f.source)
+        ));
+    }
+}
+
 fn format_inferred_suggestions(sug: &InferredSuggestions) -> String {
     let mut parts = Vec::new();
-    if let Some(ref f) = sug.album_artist {
-        parts.push(format!(
-            "album_artist={} ({})",
-            f.value,
-            format_inference_source(f.source)
-        ));
-    }
-    if let Some(ref f) = sug.artist {
-        parts.push(format!(
-            "artist={} ({})",
-            f.value,
-            format_inference_source(f.source)
-        ));
-    }
-    if let Some(ref f) = sug.album {
-        parts.push(format!(
-            "album={} ({})",
-            f.value,
-            format_inference_source(f.source)
-        ));
-    }
-    if let Some(ref f) = sug.title {
-        parts.push(format!(
-            "title={} ({})",
-            f.value,
-            format_inference_source(f.source)
-        ));
-    }
-    if let Some(ref f) = sug.track_number {
-        parts.push(format!(
-            "track={} ({})",
-            f.value,
-            format_inference_source(f.source)
-        ));
-    }
-    if let Some(ref f) = sug.disc_number {
-        parts.push(format!(
-            "disc={} ({})",
-            f.value,
-            format_inference_source(f.source)
-        ));
-    }
+    push_suggestion(&mut parts, "album_artist", sug.album_artist.as_ref());
+    push_suggestion(&mut parts, "artist", sug.artist.as_ref());
+    push_suggestion(&mut parts, "album", sug.album.as_ref());
+    push_suggestion(&mut parts, "title", sug.title.as_ref());
+    push_suggestion(&mut parts, "track", sug.track_number.as_ref());
+    push_suggestion(&mut parts, "disc", sug.disc_number.as_ref());
     if parts.is_empty() {
         "none".to_string()
     } else {
