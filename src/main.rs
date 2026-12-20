@@ -6,13 +6,41 @@ use clap::Parser;
 use music_organizer::cli::{
     Cli, EXIT_OK, EXIT_RUNTIME_ERROR, EXIT_USAGE_OR_INPUT_ERROR, ValidatedCommand,
 };
+use music_organizer::domain::config::WorkspaceConfig;
 use music_organizer::report;
 use music_organizer::stages;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let validated = match cli.into_validated() {
+    let config = match &cli.config {
+        Some(path) if path.as_os_str().is_empty() => {
+            eprintln!("error: invalid --config: path must not be empty");
+            return ExitCode::from(EXIT_USAGE_OR_INPUT_ERROR);
+        }
+        Some(path) => {
+            let raw = match std::fs::read_to_string(path) {
+                Ok(content) => content,
+                Err(err) => {
+                    eprintln!(
+                        "error: failed to read config file '{}': {err}",
+                        path.display()
+                    );
+                    return ExitCode::from(EXIT_USAGE_OR_INPUT_ERROR);
+                }
+            };
+            match WorkspaceConfig::from_toml_str(&raw) {
+                Ok(cfg) => Some(cfg),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(EXIT_USAGE_OR_INPUT_ERROR);
+                }
+            }
+        }
+        None => None,
+    };
+
+    let validated = match cli.into_validated_with_config(config.as_ref()) {
         Ok(cmd) => cmd,
         Err(err) => {
             eprintln!("error: {err}");

@@ -165,6 +165,32 @@ For incremental waves against an already-populated unified library, pass
 `--target-library /path/to/UnifiedLibrary` to Stage 1 (`analyze`) so existing
 verified tracks are skipped and existing directory casing is preserved.
 
+## Workspace Configuration (`--config`)
+
+To avoid repeating common flags across `plan`, `execute`, and `import`, create
+an optional TOML config file (for example, `./work/config.toml`):
+
+```toml
+schema_version = 1
+target_root = "/path/to/UnifiedLibrary"
+work_dir = "./work"
+space_margin_mb = 100
+```
+
+All fields except `schema_version` are optional, and unknown keys are rejected.
+Pass `--config <FILE>` before or after the subcommand; any explicit CLI flag
+overrides the config value:
+
+```bash
+# Uses target_root, work_dir, and space_margin_mb from config.toml
+music_organizer --config ./work/config.toml import --source ~/Downloads/album
+
+# Override target_root for a one-off run
+music_organizer --config ./work/config.toml import \
+  --source ~/Downloads/album \
+  --target-root /path/to/OtherLibrary
+```
+
 ## Ongoing Library Workflows (Post-Migration)
 
 Once your unified library is built, use a dedicated staging folder (for example,

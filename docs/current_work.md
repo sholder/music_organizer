@@ -3,12 +3,13 @@
 ## Project Status
 
 - **Active Phase**: All planned phases complete (Phases 0–6 & FRs
-  `FR-01`–`FR-07`, `FR-11`)
-- **Unit Tests**: `138 passed; 0 failed` (`src/lib.rs`), plus
-  `29 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+  `FR-01`–`FR-07`, `FR-09`, `FR-11`)
+- **Unit Tests**: `142 passed; 0 failed` (`src/lib.rs`), plus
+  `31 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`, `tests/stage3_execute.rs`,
   `tests/stage4_import.rs`, `tests/stage5_upgrades.rs`,
-  `tests/e2e_hardening.rs`, `tests/write_boundary_audit.rs`) via `just test`
+  `tests/workspace_config.rs`, `tests/e2e_hardening.rs`,
+  `tests/write_boundary_audit.rs`) via `just test`
 
 ## Environment Summary
 
@@ -91,6 +92,13 @@
   BLAKE3-verifies the new track first, archives and verifies each superseded
   file into a separate non-overlapping archive folder before removing the
   original, and atomically renames the new track into place.
+- [x] **FR-09: Optional workspace config file (`--config` for default paths)** —
+  Added versioned `WorkspaceConfig` (`src/domain/config.rs`,
+  `deny_unknown_fields`, `schema_version = 1`) and global `--config <FILE>` flag
+  supplying default `target_root`, `work_dir`, and `space_margin_mb` values for
+  `plan`, `execute`, and `import`. Explicit CLI flags always override config
+  values (including default-valued `--space-margin-mb 100`), with zero implicit
+  global config reads.
 - [x] **FR-11: Prebuilt release packaging & custom Homebrew tap distribution** —
   Added MIT `LICENSE`, `Cargo.toml` package metadata, GitHub Actions release
   workflow (`.github/workflows/release.yml`) building `aarch64-apple-darwin` and
@@ -106,10 +114,6 @@
   populated `Artist`/`Album` tags (or matching `overrides.toml` entries), copies
   and verifies them into `<Artist>/<Album>/`, and removes or archives the
   `_Unsorted/` originals only after post-copy BLAKE3 verification succeeds.
-- [ ] **FR-09: Optional workspace config file (`--config` for default paths)** —
-  Support an explicit configuration file (e.g., `./work/config.toml`) for
-  default `target_root`, `work_dir`, and `space_margin_mb` values while allowing
-  any CLI flag to override them and keeping unit tests hermetic.
 - [ ] **FR-10: Actionable-only starter `overrides.toml`** — Omit already-placed
   tracks (missing only track number or title) from `--init-overrides` by default
   so starter files contain only `_Unsorted/`, collisions, and ambiguous playlist

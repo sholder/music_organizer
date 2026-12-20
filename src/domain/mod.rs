@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod audio;
+pub mod config;
 pub mod execution;
 pub mod ids;
 pub mod overrides;

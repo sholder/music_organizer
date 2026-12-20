@@ -3,12 +3,16 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand};
 use thiserror::Error;
 
+use crate::domain::config::WorkspaceConfig;
+
 /// Exit code when all operations succeed.
 pub const EXIT_OK: u8 = 0;
 /// Exit code for pre-flight failures or runtime/item failures.
 pub const EXIT_RUNTIME_ERROR: u8 = 1;
 /// Exit code for invalid CLI arguments, unreadable inputs, schema errors, or invalid overrides.
 pub const EXIT_USAGE_OR_INPUT_ERROR: u8 = 2;
+/// Default extra free-space safety margin in MiB when neither CLI nor config specifies one.
+pub const DEFAULT_SPACE_MARGIN_MB: u64 = 100;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CliValidationError {
@@ -17,6 +21,12 @@ pub enum CliValidationError {
 
     #[error("import requires at least one --source directory")]
     MissingImportSources,
+
+    #[error("missing required {flag} (pass it on the CLI or set '{config_key}' in --config)")]
+    MissingRequiredArg {
+        flag: &'static str,
+        config_key: &'static str,
+    },
 
     #[error("invalid {flag}: path must not be empty")]
     EmptyPath { flag: &'static str },
@@ -30,6 +40,11 @@ pub enum CliValidationError {
 #[derive(Debug, Parser)]
 #[command(name = "music_organizer", version, about)]
 pub struct Cli {
+    /// Optional workspace config TOML file providing default `target_root`,
+    /// `work_dir`, and `space_margin_mb` values (explicit CLI flags always win).
+    #[arg(long = "config", value_name = "FILE", global = true)]
+    pub config: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -39,11 +54,11 @@ pub enum Command {
     /// Stage 1 (read-only): scan roots, hash audio/art, probe tags, and parse Takeout CSVs.
     Analyze(AnalyzeArgs),
     /// Stage 2 (read-only): compute a deterministic migration plan and anomaly report.
-    Plan(PlanArgs),
+    Plan(PlanCliArgs),
     /// Stage 3 (destination writes only): verify pre-flight checks and execute a migration plan.
-    Execute(ExecuteArgs),
+    Execute(ExecuteCliArgs),
     /// Convenience workflow: chain Stages 1–3 into a timestamped folder under `--work-dir`.
-    Import(ImportArgs),
+    Import(ImportCliArgs),
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -83,15 +98,16 @@ pub struct AnalyzeArgs {
     pub report: PathBuf,
 }
 
+/// Raw CLI arguments for `plan` (allowing `--target-root` to fall back to `--config`).
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
-pub struct PlanArgs {
+pub struct PlanCliArgs {
     /// Path to the Stage 1 `analysis.json` catalog.
     #[arg(long = "analysis", value_name = "FILE")]
     pub analysis: PathBuf,
 
     /// Destination root directory for the unified music library.
     #[arg(long = "target-root", value_name = "DIR")]
-    pub target_root: PathBuf,
+    pub target_root: Option<PathBuf>,
 
     /// Optional `overrides.toml` file for manual metadata, collision, or playlist overrides.
     #[arg(long = "overrides", value_name = "FILE")]
@@ -128,8 +144,23 @@ pub struct PlanArgs {
     pub report: PathBuf,
 }
 
+/// Validated arguments for `plan`, with `--config` defaults resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanArgs {
+    pub analysis: PathBuf,
+    pub target_root: PathBuf,
+    pub overrides: Option<PathBuf>,
+    pub unsorted_dir: String,
+    pub use_takeout_csv: bool,
+    pub allow_quality_upgrades: bool,
+    pub init_overrides: Option<PathBuf>,
+    pub output: PathBuf,
+    pub report: PathBuf,
+}
+
+/// Raw CLI arguments for `execute` (allowing `--space-margin-mb` to fall back to `--config`).
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
-pub struct ExecuteArgs {
+pub struct ExecuteCliArgs {
     /// Path to the Stage 2 `plan.json` execution plan.
     #[arg(long = "plan", value_name = "FILE")]
     pub plan: PathBuf,
@@ -143,9 +174,10 @@ pub struct ExecuteArgs {
     #[arg(long = "archive-replaced", value_name = "DIR")]
     pub archive_replaced: Option<PathBuf>,
 
-    /// Extra free-space safety margin in MiB required on the destination volume.
-    #[arg(long = "space-margin-mb", value_name = "MB", default_value_t = 100)]
-    pub space_margin_mb: u64,
+    /// Extra free-space safety margin in MiB required on the destination volume
+    /// (defaults to config `space_margin_mb` or 100).
+    #[arg(long = "space-margin-mb", value_name = "MB")]
+    pub space_margin_mb: Option<u64>,
 
     /// Path to append per-item JSONL execution events.
     #[arg(
@@ -164,19 +196,31 @@ pub struct ExecuteArgs {
     pub report: PathBuf,
 }
 
+/// Validated arguments for `execute`, with `--config` defaults resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecuteArgs {
+    pub plan: PathBuf,
+    pub dry_run: bool,
+    pub archive_replaced: Option<PathBuf>,
+    pub space_margin_mb: u64,
+    pub log: PathBuf,
+    pub report: PathBuf,
+}
+
+/// Raw CLI arguments for `import` (allowing defaults to fall back to `--config`).
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
-pub struct ImportArgs {
+pub struct ImportCliArgs {
     /// Incoming album/purchase directory to import (repeatable).
     #[arg(long = "source", value_name = "DIR", required = true)]
     pub source: Vec<PathBuf>,
 
     /// Destination root directory for the unified music library.
     #[arg(long = "target-root", value_name = "DIR")]
-    pub target_root: PathBuf,
+    pub target_root: Option<PathBuf>,
 
     /// Working directory where timestamped import run artifacts are written.
     #[arg(long = "work-dir", value_name = "DIR")]
-    pub work_dir: PathBuf,
+    pub work_dir: Option<PathBuf>,
 
     /// Execute copies into `--target-root` (default is a dry-run preview).
     #[arg(long = "apply", default_value_t = false)]
@@ -190,8 +234,20 @@ pub struct ImportArgs {
     )]
     pub unsorted_dir: String,
 
-    /// Extra free-space safety margin in MiB required on the destination volume.
-    #[arg(long = "space-margin-mb", value_name = "MB", default_value_t = 100)]
+    /// Extra free-space safety margin in MiB required on the destination volume
+    /// (defaults to config `space_margin_mb` or 100).
+    #[arg(long = "space-margin-mb", value_name = "MB")]
+    pub space_margin_mb: Option<u64>,
+}
+
+/// Validated arguments for `import`, with `--config` defaults resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportArgs {
+    pub source: Vec<PathBuf>,
+    pub target_root: PathBuf,
+    pub work_dir: PathBuf,
+    pub apply: bool,
+    pub unsorted_dir: String,
     pub space_margin_mb: u64,
 }
 
@@ -204,10 +260,20 @@ pub enum ValidatedCommand {
 }
 
 impl Cli {
-    /// Validates semantic CLI invariants that `clap` cannot express structurally
-    /// (such as non-empty paths, at least one Stage 1 source root, and a safe,
-    /// non-reserved `--unsorted-dir` segment name).
+    /// Validates semantic CLI invariants without a workspace config file.
     pub fn into_validated(self) -> Result<ValidatedCommand, CliValidationError> {
+        self.into_validated_with_config(None)
+    }
+
+    /// Validates semantic CLI invariants, applying optional defaults from `config`
+    /// while ensuring explicit CLI flags always take precedence.
+    pub fn into_validated_with_config(
+        self,
+        config: Option<&WorkspaceConfig>,
+    ) -> Result<ValidatedCommand, CliValidationError> {
+        if let Some(path) = &self.config {
+            ensure_non_empty_path("--config", path)?;
+        }
         match self.command {
             Command::Analyze(args) => {
                 if args.takeout.is_empty() && args.existing_library.is_empty() {
@@ -229,9 +295,16 @@ impl Cli {
                 ensure_non_empty_path("--report", &args.report)?;
                 Ok(ValidatedCommand::Analyze(args))
             }
-            Command::Plan(mut args) => {
+            Command::Plan(args) => {
                 ensure_non_empty_path("--analysis", &args.analysis)?;
-                ensure_non_empty_path("--target-root", &args.target_root)?;
+                let target_root = args
+                    .target_root
+                    .or_else(|| config.and_then(|c| c.target_root.clone()))
+                    .ok_or(CliValidationError::MissingRequiredArg {
+                        flag: "--target-root",
+                        config_key: "target_root",
+                    })?;
+                ensure_non_empty_path("--target-root", &target_root)?;
                 if let Some(path) = &args.overrides {
                     ensure_non_empty_path("--overrides", path)?;
                 }
@@ -241,8 +314,18 @@ impl Cli {
                 ensure_non_empty_path("--output", &args.output)?;
                 ensure_non_empty_path("--report", &args.report)?;
 
-                args.unsorted_dir = validate_unsorted_dir_arg(args.unsorted_dir)?;
-                Ok(ValidatedCommand::Plan(args))
+                let unsorted_dir = validate_unsorted_dir_arg(args.unsorted_dir)?;
+                Ok(ValidatedCommand::Plan(PlanArgs {
+                    analysis: args.analysis,
+                    target_root,
+                    overrides: args.overrides,
+                    unsorted_dir,
+                    use_takeout_csv: args.use_takeout_csv,
+                    allow_quality_upgrades: args.allow_quality_upgrades,
+                    init_overrides: args.init_overrides,
+                    output: args.output,
+                    report: args.report,
+                }))
             }
             Command::Execute(args) => {
                 ensure_non_empty_path("--plan", &args.plan)?;
@@ -251,19 +334,55 @@ impl Cli {
                 }
                 ensure_non_empty_path("--log", &args.log)?;
                 ensure_non_empty_path("--report", &args.report)?;
-                Ok(ValidatedCommand::Execute(args))
+                let space_margin_mb = args
+                    .space_margin_mb
+                    .or_else(|| config.and_then(|c| c.space_margin_mb))
+                    .unwrap_or(DEFAULT_SPACE_MARGIN_MB);
+                Ok(ValidatedCommand::Execute(ExecuteArgs {
+                    plan: args.plan,
+                    dry_run: args.dry_run,
+                    archive_replaced: args.archive_replaced,
+                    space_margin_mb,
+                    log: args.log,
+                    report: args.report,
+                }))
             }
-            Command::Import(mut args) => {
+            Command::Import(args) => {
                 if args.source.is_empty() {
                     return Err(CliValidationError::MissingImportSources);
                 }
                 for path in &args.source {
                     ensure_non_empty_path("--source", path)?;
                 }
-                ensure_non_empty_path("--target-root", &args.target_root)?;
-                ensure_non_empty_path("--work-dir", &args.work_dir)?;
-                args.unsorted_dir = validate_unsorted_dir_arg(args.unsorted_dir)?;
-                Ok(ValidatedCommand::Import(args))
+                let target_root = args
+                    .target_root
+                    .or_else(|| config.and_then(|c| c.target_root.clone()))
+                    .ok_or(CliValidationError::MissingRequiredArg {
+                        flag: "--target-root",
+                        config_key: "target_root",
+                    })?;
+                let work_dir = args
+                    .work_dir
+                    .or_else(|| config.and_then(|c| c.work_dir.clone()))
+                    .ok_or(CliValidationError::MissingRequiredArg {
+                        flag: "--work-dir",
+                        config_key: "work_dir",
+                    })?;
+                ensure_non_empty_path("--target-root", &target_root)?;
+                ensure_non_empty_path("--work-dir", &work_dir)?;
+                let unsorted_dir = validate_unsorted_dir_arg(args.unsorted_dir)?;
+                let space_margin_mb = args
+                    .space_margin_mb
+                    .or_else(|| config.and_then(|c| c.space_margin_mb))
+                    .unwrap_or(DEFAULT_SPACE_MARGIN_MB);
+                Ok(ValidatedCommand::Import(ImportArgs {
+                    source: args.source,
+                    target_root,
+                    work_dir,
+                    apply: args.apply,
+                    unsorted_dir,
+                    space_margin_mb,
+                }))
             }
         }
     }
@@ -523,6 +642,7 @@ mod tests {
     #[test]
     fn into_validated_rejects_programmatic_empty_paths() {
         let analyze_empty = Cli {
+            config: None,
             command: Command::Analyze(AnalyzeArgs {
                 takeout: vec![PathBuf::new()],
                 existing_library: Vec::new(),
@@ -539,9 +659,10 @@ mod tests {
         );
 
         let plan_empty = Cli {
-            command: Command::Plan(PlanArgs {
+            config: None,
+            command: Command::Plan(PlanCliArgs {
                 analysis: PathBuf::from("analysis.json"),
-                target_root: PathBuf::new(),
+                target_root: Some(PathBuf::new()),
                 overrides: None,
                 unsorted_dir: "_Unsorted".to_string(),
                 use_takeout_csv: false,
@@ -559,11 +680,12 @@ mod tests {
         );
 
         let execute_empty = Cli {
-            command: Command::Execute(ExecuteArgs {
+            config: None,
+            command: Command::Execute(ExecuteCliArgs {
                 plan: PathBuf::new(),
                 dry_run: false,
                 archive_replaced: None,
-                space_margin_mb: 100,
+                space_margin_mb: Some(100),
                 log: PathBuf::from("execution_log.jsonl"),
                 report: PathBuf::from("execution_report.md"),
             }),
@@ -652,18 +774,142 @@ mod tests {
         assert_eq!(apply_args.space_margin_mb, 250);
 
         let empty_sources = Cli {
-            command: Command::Import(ImportArgs {
+            config: None,
+            command: Command::Import(ImportCliArgs {
                 source: Vec::new(),
-                target_root: PathBuf::from("Unified"),
-                work_dir: PathBuf::from("work"),
+                target_root: Some(PathBuf::from("Unified")),
+                work_dir: Some(PathBuf::from("work")),
                 apply: false,
                 unsorted_dir: "_Unsorted".to_string(),
-                space_margin_mb: 100,
+                space_margin_mb: Some(100),
             }),
         };
         assert_eq!(
             empty_sources.into_validated(),
             Err(CliValidationError::MissingImportSources)
+        );
+    }
+
+    #[test]
+    fn workspace_config_supplies_defaults_and_explicit_cli_flags_override() {
+        let cfg = WorkspaceConfig {
+            schema_version: 1,
+            target_root: Some(PathBuf::from("CfgTarget")),
+            work_dir: Some(PathBuf::from("CfgWork")),
+            space_margin_mb: Some(500),
+        };
+
+        // Import inherits all 3 defaults from config
+        let cli_import = Cli::try_parse_from([
+            "music_organizer",
+            "--config",
+            "work/config.toml",
+            "import",
+            "--source",
+            "Album",
+        ])
+        .expect("parse import with config");
+        let ValidatedCommand::Import(import_args) = cli_import
+            .into_validated_with_config(Some(&cfg))
+            .expect("validate import with config")
+        else {
+            panic!("expected Import");
+        };
+        assert_eq!(import_args.target_root, PathBuf::from("CfgTarget"));
+        assert_eq!(import_args.work_dir, PathBuf::from("CfgWork"));
+        assert_eq!(import_args.space_margin_mb, 500);
+
+        // Explicit CLI flags (including default-looking 100) override config values
+        let cli_override = Cli::try_parse_from([
+            "music_organizer",
+            "import",
+            "--config",
+            "work/config.toml",
+            "--source",
+            "Album",
+            "--target-root",
+            "CliTarget",
+            "--space-margin-mb",
+            "100",
+        ])
+        .expect("parse import with overrides");
+        let ValidatedCommand::Import(override_args) = cli_override
+            .into_validated_with_config(Some(&cfg))
+            .expect("validate import overrides")
+        else {
+            panic!("expected Import");
+        };
+        assert_eq!(override_args.target_root, PathBuf::from("CliTarget"));
+        assert_eq!(override_args.work_dir, PathBuf::from("CfgWork"));
+        assert_eq!(override_args.space_margin_mb, 100);
+
+        // Missing target_root when neither CLI nor config supplies it returns MissingRequiredArg
+        let cli_missing =
+            Cli::try_parse_from(["music_organizer", "plan", "--analysis", "analysis.json"])
+                .expect("parse plan without target-root");
+        assert_eq!(
+            cli_missing.into_validated_with_config(None),
+            Err(CliValidationError::MissingRequiredArg {
+                flag: "--target-root",
+                config_key: "target_root",
+            })
+        );
+
+        // Plan inherits target_root from config
+        let plan_cfg = Cli::try_parse_from(["music_organizer", "plan", "--analysis", "a.json"])
+            .expect("parse plan with config");
+        let ValidatedCommand::Plan(plan_args) = plan_cfg
+            .into_validated_with_config(Some(&cfg))
+            .expect("validate plan with config")
+        else {
+            panic!("expected Plan");
+        };
+        assert_eq!(plan_args.target_root, PathBuf::from("CfgTarget"));
+
+        // Execute inherits and overrides space_margin_mb from config
+        let exec_cfg = Cli::try_parse_from(["music_organizer", "execute", "--plan", "p.json"])
+            .expect("parse execute with config");
+        let ValidatedCommand::Execute(exec_args) = exec_cfg
+            .into_validated_with_config(Some(&cfg))
+            .expect("validate execute with config")
+        else {
+            panic!("expected Execute");
+        };
+        assert_eq!(exec_args.space_margin_mb, 500);
+
+        let exec_ovr = Cli::try_parse_from([
+            "music_organizer",
+            "execute",
+            "--plan",
+            "p.json",
+            "--space-margin-mb",
+            "100",
+        ])
+        .expect("parse execute with override");
+        let ValidatedCommand::Execute(exec_ovr_args) = exec_ovr
+            .into_validated_with_config(Some(&cfg))
+            .expect("validate execute with override")
+        else {
+            panic!("expected Execute");
+        };
+        assert_eq!(exec_ovr_args.space_margin_mb, 100);
+
+        // Import missing work_dir when neither CLI nor config supplies it
+        let import_missing_work = Cli::try_parse_from([
+            "music_organizer",
+            "import",
+            "--source",
+            "Album",
+            "--target-root",
+            "Unified",
+        ])
+        .expect("parse import without work-dir");
+        assert_eq!(
+            import_missing_work.into_validated_with_config(None),
+            Err(CliValidationError::MissingRequiredArg {
+                flag: "--work-dir",
+                config_key: "work_dir",
+            })
         );
     }
 }
