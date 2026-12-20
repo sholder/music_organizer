@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 use crate::domain::ids::{ContentHash, RelativePath};
+use crate::domain::plan::ReplacedFile;
 use crate::io::artifact_writer;
 use crate::io::hasher::{self, HASH_BUFFER_SIZE};
 
@@ -28,6 +29,23 @@ pub(super) enum LibraryWriteError {
 
     #[error("destination '{path}' appeared unexpectedly before atomic rename; refusing overwrite")]
     DestinationAlreadyExists { path: PathBuf },
+
+    #[error("archive root '{archive_root}' overlaps target or source root '{other_root}'")]
+    ArchiveOverlapsRoot {
+        archive_root: PathBuf,
+        other_root: PathBuf,
+    },
+
+    #[error(
+        "superseded target file '{path}' failed verification before archiving: expected {expected} ({expected_size} bytes), got {actual} ({actual_size} bytes)"
+    )]
+    SupersededFileMismatch {
+        path: PathBuf,
+        expected: ContentHash,
+        actual: ContentHash,
+        expected_size: u64,
+        actual_size: u64,
+    },
 
     #[error("refusing to write playlist '{path}': extension must be '.m3u8'")]
     InvalidPlaylistExtension { path: RelativePath },
@@ -286,6 +304,199 @@ impl LibraryWriter {
         Ok(reread_bytes)
     }
 
+    /// Safely replaces `replaced_files` in `target_root` with a higher-quality
+    /// track from `source_path`:
+    /// 1. Streams `source_path` into a sibling `.part` temp file inside `target_root`,
+    ///    flushes/syncs, and BLAKE3-verifies the written copy from disk first.
+    /// 2. Copies each superseded file into `archive_root`, BLAKE3-verifies the
+    ///    archived copy from disk (never overwriting distinct prior archives), and
+    ///    removes the superseded original only after archive verification succeeds.
+    /// 3. Atomically renames the verified `.part` file into `target_rel`.
+    pub(super) fn replace_file_with_archive(
+        &self,
+        source_path: &Path,
+        target_rel: &RelativePath,
+        expected_hash: ContentHash,
+        expected_size: u64,
+        replaced_files: &[ReplacedFile],
+        archive_root: &Path,
+    ) -> Result<u64, LibraryWriteError> {
+        let final_path = self.resolve_safe_destination(target_rel)?;
+        let resolved_archive = self.resolve_safe_archive_root(archive_root)?;
+
+        // 1. Open new source and stage a verified copy in a sibling `.part` temp file.
+        let mut src_file = File::open(source_path).map_err(|source| LibraryWriteError::Fs {
+            path: source_path.to_path_buf(),
+            source,
+        })?;
+        let parent = final_path.parent().ok_or_else(|| LibraryWriteError::Fs {
+            path: final_path.clone(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination has no parent directory",
+            ),
+        })?;
+        fs::create_dir_all(parent).map_err(|source| LibraryWriteError::Fs {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+
+        let (temp_path, temp_file) = create_unique_temp_file(parent, &expected_hash)?;
+        let mut guard = TempFileGuard::new(temp_path.clone(), temp_file);
+        let (streamed_hash, streamed_bytes) =
+            stream_copy_and_hash(&mut src_file, guard.file_mut()?, source_path, &temp_path)?;
+        if streamed_bytes != expected_size {
+            return Err(LibraryWriteError::SourceSizeMismatch {
+                path: source_path.to_path_buf(),
+                expected: expected_size,
+                actual: streamed_bytes,
+            });
+        }
+        if streamed_hash != expected_hash {
+            return Err(LibraryWriteError::SourceHashMismatch {
+                path: source_path.to_path_buf(),
+                expected: expected_hash,
+                actual: streamed_hash,
+            });
+        }
+        guard.flush_sync_and_close()?;
+
+        let (reread_hash, reread_bytes) =
+            hasher::hash_file(&temp_path).map_err(|source| LibraryWriteError::Fs {
+                path: temp_path.clone(),
+                source,
+            })?;
+        if reread_hash != expected_hash || reread_bytes != expected_size {
+            return Err(LibraryWriteError::PostWriteVerificationFailed {
+                path: final_path,
+                expected: expected_hash,
+                actual: reread_hash,
+                expected_size,
+                actual_size: reread_bytes,
+            });
+        }
+
+        // 2. Verify every superseded target file matches the plan before touching anything.
+        let mut superseded_paths: Vec<(PathBuf, &ReplacedFile)> =
+            Vec::with_capacity(replaced_files.len());
+        for old in replaced_files {
+            let old_path = self.resolve_safe_destination(&old.target_rel_path)?;
+            match fs::symlink_metadata(&old_path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    return Err(LibraryWriteError::DestinationNotRegularFile { path: old_path });
+                }
+                Ok(_) => {}
+                Err(source) => {
+                    return Err(LibraryWriteError::Fs {
+                        path: old_path,
+                        source,
+                    });
+                }
+            }
+            let (actual_hash, actual_size) =
+                hasher::hash_file(&old_path).map_err(|source| LibraryWriteError::Fs {
+                    path: old_path.clone(),
+                    source,
+                })?;
+            if actual_hash != old.expected_hash || actual_size != old.expected_size_bytes {
+                return Err(LibraryWriteError::SupersededFileMismatch {
+                    path: old_path,
+                    expected: old.expected_hash,
+                    actual: actual_hash,
+                    expected_size: old.expected_size_bytes,
+                    actual_size,
+                });
+            }
+            superseded_paths.push((old_path, old));
+        }
+
+        // 3. For cross-format upgrades, verify final_path does not unexpectedly already exist
+        //    BEFORE archiving or removing any superseded target file.
+        let final_is_superseded = superseded_paths.iter().any(|(p, _)| p == &final_path);
+        if !final_is_superseded {
+            match fs::symlink_metadata(&final_path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(LibraryWriteError::DestinationAlreadyExists { path: final_path });
+                }
+                Err(source) => {
+                    return Err(LibraryWriteError::Fs {
+                        path: final_path,
+                        source,
+                    });
+                }
+            }
+        }
+
+        // 4. Archive each superseded file with post-write BLAKE3 verification before removing it.
+        for (old_path, old) in &superseded_paths {
+            archive_file_verified(
+                old_path,
+                &resolved_archive,
+                &old.target_rel_path,
+                old.expected_hash,
+                old.expected_size_bytes,
+            )?;
+        }
+
+        for (old_path, _) in &superseded_paths {
+            fs::remove_file(old_path).map_err(|source| LibraryWriteError::Fs {
+                path: old_path.clone(),
+                source,
+            })?;
+        }
+
+        // 5. Re-confirm final_path is clear right before atomic rename.
+        match fs::symlink_metadata(&final_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(LibraryWriteError::DestinationAlreadyExists { path: final_path });
+            }
+            Err(source) => {
+                return Err(LibraryWriteError::Fs {
+                    path: final_path,
+                    source,
+                });
+            }
+        }
+
+        // 6. Atomically rename the verified new track into place.
+        fs::rename(&temp_path, &final_path).map_err(|source| LibraryWriteError::Fs {
+            path: final_path,
+            source,
+        })?;
+        guard.disarm();
+
+        Ok(reread_bytes)
+    }
+
+    fn resolve_safe_archive_root(&self, archive_root: &Path) -> Result<PathBuf, LibraryWriteError> {
+        let resolved_archive =
+            artifact_writer::resolve_for_containment(archive_root).map_err(|source| {
+                LibraryWriteError::Fs {
+                    path: archive_root.to_path_buf(),
+                    source,
+                }
+            })?;
+        if resolved_archive.starts_with(&self.resolved_target_root)
+            || self.resolved_target_root.starts_with(&resolved_archive)
+        {
+            return Err(LibraryWriteError::ArchiveOverlapsRoot {
+                archive_root: archive_root.to_path_buf(),
+                other_root: self.resolved_target_root.clone(),
+            });
+        }
+        for protected in &self.resolved_protected_roots {
+            if resolved_archive.starts_with(protected) || protected.starts_with(&resolved_archive) {
+                return Err(LibraryWriteError::ArchiveOverlapsRoot {
+                    archive_root: archive_root.to_path_buf(),
+                    other_root: protected.clone(),
+                });
+            }
+        }
+        Ok(resolved_archive)
+    }
+
     /// Writes a UTF-8 `.m3u8` playlist (no BOM) via temp sibling file, `sync_data()`,
     /// disk re-read verification, and atomic rename.
     pub(super) fn write_playlist_atomic(
@@ -430,6 +641,105 @@ impl LibraryWriter {
 
         Ok(resolved)
     }
+}
+
+fn archive_file_verified(
+    old_path: &Path,
+    resolved_archive_root: &Path,
+    rel: &RelativePath,
+    expected_hash: ContentHash,
+    expected_size: u64,
+) -> Result<(), LibraryWriteError> {
+    let mut dest_path = resolved_archive_root.join(rel.to_path_buf());
+    let mut attempt: u32 = 2;
+    loop {
+        match fs::symlink_metadata(&dest_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let (existing_hash, existing_size) =
+                    hasher::hash_file(&dest_path).map_err(|source| LibraryWriteError::Fs {
+                        path: dest_path.clone(),
+                        source,
+                    })?;
+                if existing_hash == expected_hash && existing_size == expected_size {
+                    // Identical archived copy already verified.
+                    return Ok(());
+                }
+                let file_name = rel.file_name().unwrap_or("archived");
+                let (stem, ext) = match file_name.rfind('.').filter(|&i| i > 0) {
+                    Some(i) => (&file_name[..i], &file_name[i..]),
+                    None => (file_name, ""),
+                };
+                let next_name = format!("{stem} ({attempt}){ext}");
+                dest_path = resolved_archive_root
+                    .join(rel.parent().map(|p| p.to_path_buf()).unwrap_or_default())
+                    .join(next_name);
+                attempt += 1;
+            }
+            Ok(_) => {
+                return Err(LibraryWriteError::DestinationNotRegularFile { path: dest_path });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(LibraryWriteError::Fs {
+                    path: dest_path,
+                    source,
+                });
+            }
+        }
+    }
+
+    let parent = dest_path.parent().ok_or_else(|| LibraryWriteError::Fs {
+        path: dest_path.clone(),
+        source: io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive destination has no parent directory",
+        ),
+    })?;
+    fs::create_dir_all(parent).map_err(|source| LibraryWriteError::Fs {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+
+    let mut src_file = File::open(old_path).map_err(|source| LibraryWriteError::Fs {
+        path: old_path.to_path_buf(),
+        source,
+    })?;
+    let (temp_path, temp_file) = create_unique_temp_file(parent, &expected_hash)?;
+    let mut guard = TempFileGuard::new(temp_path.clone(), temp_file);
+    let (streamed_hash, streamed_bytes) =
+        stream_copy_and_hash(&mut src_file, guard.file_mut()?, old_path, &temp_path)?;
+    if streamed_bytes != expected_size || streamed_hash != expected_hash {
+        return Err(LibraryWriteError::SupersededFileMismatch {
+            path: old_path.to_path_buf(),
+            expected: expected_hash,
+            actual: streamed_hash,
+            expected_size,
+            actual_size: streamed_bytes,
+        });
+    }
+    guard.flush_sync_and_close()?;
+
+    let (reread_hash, reread_bytes) =
+        hasher::hash_file(&temp_path).map_err(|source| LibraryWriteError::Fs {
+            path: temp_path.clone(),
+            source,
+        })?;
+    if reread_hash != expected_hash || reread_bytes != expected_size {
+        return Err(LibraryWriteError::PostWriteVerificationFailed {
+            path: dest_path,
+            expected: expected_hash,
+            actual: reread_hash,
+            expected_size,
+            actual_size: reread_bytes,
+        });
+    }
+
+    fs::rename(&temp_path, &dest_path).map_err(|source| LibraryWriteError::Fs {
+        path: dest_path,
+        source,
+    })?;
+    guard.disarm();
+    Ok(())
 }
 
 fn create_unique_temp_file(

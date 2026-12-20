@@ -125,6 +125,34 @@ pub enum PreFlightIssue {
         playlist_rel_path: RelativePath,
         entry_rel_path: RelativePath,
     },
+
+    #[error(
+        "plan contains {upgrade_count} quality upgrade replacement(s); pass --archive-replaced <DIR> to archive superseded files safely"
+    )]
+    ArchiveReplacedRequired { upgrade_count: usize },
+
+    #[error("archive directory '{archive_root}' overlaps target or source root '{other_root}'")]
+    ArchiveOverlapsRoot {
+        archive_root: PathBuf,
+        other_root: PathBuf,
+    },
+
+    #[error(
+        "superseded target file '{target_rel_path}' failed verification: expected {expected_hash} ({expected_bytes} bytes), found {actual_hash} ({actual_bytes} bytes)"
+    )]
+    SupersededTargetMismatch {
+        target_rel_path: RelativePath,
+        expected_hash: ContentHash,
+        actual_hash: ContentHash,
+        expected_bytes: u64,
+        actual_bytes: u64,
+    },
+
+    #[error("superseded target file '{target_rel_path}' is missing or unreadable: {reason}")]
+    SupersededTargetMissingOrUnreadable {
+        target_rel_path: RelativePath,
+        reason: String,
+    },
 }
 
 /// Structured errors returned by Stage 3 (`execute`).
@@ -178,6 +206,7 @@ impl ExecuteError {
 pub struct PreFlightSummary {
     pub pending_copies: Vec<CopyOperation>,
     pub already_present: Vec<CopyOperation>,
+    pub already_replaced: Vec<RelativePath>,
     pub rendered_playlists: Vec<(RelativePath, String)>,
     pub remaining_copy_bytes: u64,
     pub margin_bytes: u64,
@@ -252,6 +281,16 @@ pub fn run_preflight(
 pub fn run_preflight_with_progress(
     plan: &MigrationPlan,
     space_margin_mb: u64,
+    disk_space: &dyn DiskSpaceProvider,
+    progress: &mut dyn Write,
+) -> Result<PreFlightSummary, ExecuteError> {
+    run_preflight_with_archive(plan, space_margin_mb, None, disk_space, progress)
+}
+
+fn run_preflight_with_archive(
+    plan: &MigrationPlan,
+    space_margin_mb: u64,
+    archive_replaced: Option<&Path>,
     disk_space: &dyn DiskSpaceProvider,
     progress: &mut dyn Write,
 ) -> Result<PreFlightSummary, ExecuteError> {
@@ -436,7 +475,247 @@ pub fn run_preflight_with_progress(
         }
     }
 
-    // 3. Inspect planned playlists & pre-render UTF-8 `.m3u8` payloads.
+    // 3. Inspect planned quality-upgrade replacements (requires --archive-replaced).
+    let mut replace_bytes: u64 = 0;
+    let mut already_replaced: Vec<RelativePath> = Vec::new();
+    let mut archive_root_to_check: Option<PathBuf> = None;
+    if !plan.replace_operations.is_empty() {
+        let Some(archive_root) = archive_replaced else {
+            issues.push(PreFlightIssue::ArchiveReplacedRequired {
+                upgrade_count: plan.replace_operations.len(),
+            });
+            return Err(ExecuteError::PreFlightFailed { issues });
+        };
+        match artifact_writer::resolve_for_containment(archive_root) {
+            Ok(resolved_archive) => {
+                if resolved_archive.starts_with(&resolved_target_root)
+                    || resolved_target_root.starts_with(&resolved_archive)
+                {
+                    issues.push(PreFlightIssue::ArchiveOverlapsRoot {
+                        archive_root: archive_root.to_path_buf(),
+                        other_root: resolved_target_root.clone(),
+                    });
+                }
+                for protected in &protected_source_roots {
+                    if let Ok(resolved_src) = artifact_writer::resolve_for_containment(protected)
+                        && (resolved_archive.starts_with(&resolved_src)
+                            || resolved_src.starts_with(&resolved_archive))
+                    {
+                        issues.push(PreFlightIssue::ArchiveOverlapsRoot {
+                            archive_root: archive_root.to_path_buf(),
+                            other_root: protected.clone(),
+                        });
+                    }
+                }
+                // Check archive_root (or nearest existing ancestor) is a writable directory.
+                match fs::metadata(&resolved_archive) {
+                    Ok(meta) if !meta.is_dir() => {
+                        issues.push(PreFlightIssue::TargetRootNotDirectory {
+                            path: resolved_archive.clone(),
+                        });
+                    }
+                    Ok(meta) => {
+                        check_dir_writable_best_effort(&resolved_archive, &meta, &mut issues);
+                        archive_root_to_check = Some(resolved_archive);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        match disk_space::find_existing_ancestor_dir(&resolved_archive) {
+                            Ok(ancestor) => match fs::metadata(&ancestor) {
+                                Ok(meta) => {
+                                    check_dir_writable_best_effort(&ancestor, &meta, &mut issues);
+                                    archive_root_to_check = Some(resolved_archive);
+                                }
+                                Err(source) => {
+                                    issues.push(PreFlightIssue::TargetRootUnreadable {
+                                        path: ancestor,
+                                        reason: source.to_string(),
+                                    });
+                                }
+                            },
+                            Err(IoError::Fs { path, source })
+                                if source.kind() == io::ErrorKind::NotADirectory =>
+                            {
+                                issues.push(PreFlightIssue::TargetRootNotDirectory { path });
+                            }
+                            Err(err) => {
+                                issues.push(PreFlightIssue::TargetRootUnreadable {
+                                    path: resolved_archive,
+                                    reason: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
+                        issues.push(PreFlightIssue::TargetRootNotDirectory {
+                            path: resolved_archive,
+                        });
+                    }
+                    Err(source) => {
+                        issues.push(PreFlightIssue::TargetRootUnreadable {
+                            path: resolved_archive,
+                            reason: source.to_string(),
+                        });
+                    }
+                }
+            }
+            Err(source) => {
+                issues.push(PreFlightIssue::TargetRootUnreadable {
+                    path: archive_root.to_path_buf(),
+                    reason: source.to_string(),
+                });
+            }
+        }
+
+        let total_replaces = plan.replace_operations.len();
+        let mut last_replace_progress = Instant::now();
+        for (idx, rep) in plan.replace_operations.iter().enumerate() {
+            let folded = CaseFoldedPath::from_relative_path(&rep.target_rel_path);
+            if !seen_targets.insert(folded.clone()) {
+                issues.push(PreFlightIssue::DuplicateTargetPath {
+                    target_rel_path: rep.target_rel_path.clone(),
+                });
+                continue;
+            }
+            for old in &rep.replaced_files {
+                let old_folded = CaseFoldedPath::from_relative_path(&old.target_rel_path);
+                if old_folded != folded && !seen_targets.insert(old_folded) {
+                    issues.push(PreFlightIssue::DuplicateTargetPath {
+                        target_rel_path: old.target_rel_path.clone(),
+                    });
+                }
+            }
+            if let Err(issue) =
+                check_destination_ancestors(&resolved_target_root, &rep.target_rel_path)
+            {
+                issues.push(issue);
+                continue;
+            }
+
+            // Idempotency check: if the upgraded target already matches the new source hash/size
+            // AND all distinct-path superseded files are already gone, skip as already applied.
+            let dest_path = resolved_target_root.join(rep.target_rel_path.to_path_buf());
+            let new_already_installed = match fs::symlink_metadata(&dest_path) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    matches!(
+                        hasher::hash_file(&dest_path),
+                        Ok((h, s)) if h == rep.source_hash && s == rep.source_size_bytes
+                    )
+                }
+                _ => false,
+            };
+            let distinct_old_all_absent = rep.replaced_files.iter().all(|old| {
+                if CaseFoldedPath::from_relative_path(&old.target_rel_path) == folded {
+                    return true;
+                }
+                let old_path = resolved_target_root.join(old.target_rel_path.to_path_buf());
+                matches!(
+                    fs::symlink_metadata(&old_path),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound
+                )
+            });
+
+            if new_already_installed && distinct_old_all_absent {
+                already_replaced.push(rep.target_rel_path.clone());
+            } else {
+                verify_pending_source(
+                    &CopyOperation {
+                        kind: rep.kind,
+                        source_path: rep.source_path.clone(),
+                        source_size_bytes: rep.source_size_bytes,
+                        source_hash: rep.source_hash,
+                        target_rel_path: rep.target_rel_path.clone(),
+                    },
+                    &mut issues,
+                );
+                let mut old_bytes: u64 = 0;
+                for old in &rep.replaced_files {
+                    let old_path = resolved_target_root.join(old.target_rel_path.to_path_buf());
+                    match fs::symlink_metadata(&old_path) {
+                        Ok(meta) if meta.file_type().is_file() => {
+                            match hasher::hash_file(&old_path) {
+                                Ok((actual_hash, actual_bytes))
+                                    if actual_hash == old.expected_hash
+                                        && actual_bytes == old.expected_size_bytes =>
+                                {
+                                    old_bytes = old_bytes.saturating_add(old.expected_size_bytes);
+                                }
+                                Ok((actual_hash, actual_bytes)) => {
+                                    issues.push(PreFlightIssue::SupersededTargetMismatch {
+                                        target_rel_path: old.target_rel_path.clone(),
+                                        expected_hash: old.expected_hash,
+                                        actual_hash,
+                                        expected_bytes: old.expected_size_bytes,
+                                        actual_bytes,
+                                    });
+                                }
+                                Err(source) => {
+                                    issues.push(
+                                        PreFlightIssue::SupersededTargetMissingOrUnreadable {
+                                            target_rel_path: old.target_rel_path.clone(),
+                                            reason: source.to_string(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            issues.push(PreFlightIssue::DestinationNotRegularFile {
+                                target_rel_path: old.target_rel_path.clone(),
+                                path: old_path,
+                            });
+                        }
+                        Err(source) => {
+                            issues.push(PreFlightIssue::SupersededTargetMissingOrUnreadable {
+                                target_rel_path: old.target_rel_path.clone(),
+                                reason: source.to_string(),
+                            });
+                        }
+                    }
+                }
+                replace_bytes = replace_bytes
+                    .saturating_add(rep.source_size_bytes)
+                    .saturating_add(old_bytes);
+            }
+
+            let done = idx + 1;
+            if done == total_replaces
+                || done.is_multiple_of(PREFLIGHT_PROGRESS_INTERVAL)
+                || last_replace_progress.elapsed() >= PROGRESS_TIME_INTERVAL
+            {
+                let _ = writeln!(
+                    progress,
+                    "Pre-flight: verified {done}/{total_replaces} quality upgrade(s) [{}]",
+                    report::format_duration(preflight_start.elapsed())
+                );
+                let _ = progress.flush();
+                last_replace_progress = Instant::now();
+            }
+        }
+        // Sanity check archive volume free space separately when available (best-effort).
+        if let Some(ref archive_dir) = archive_root_to_check
+            && let Ok(avail) = disk_space.available_bytes(archive_dir)
+        {
+            let archive_needed = plan
+                .replace_operations
+                .iter()
+                .filter(|r| !already_replaced.contains(&r.target_rel_path))
+                .flat_map(|r| r.replaced_files.iter())
+                .map(|o| o.expected_size_bytes)
+                .fold(0u64, u64::saturating_add)
+                .saturating_add(space_margin_mb.saturating_mul(1024 * 1024));
+            if avail < archive_needed {
+                issues.push(PreFlightIssue::InsufficientDiskSpace {
+                    available_bytes: avail,
+                    required_bytes: archive_needed,
+                    remaining_copy_bytes: archive_needed
+                        .saturating_sub(space_margin_mb.saturating_mul(1024 * 1024)),
+                    margin_bytes: space_margin_mb.saturating_mul(1024 * 1024),
+                });
+            }
+        }
+    }
+
+    // 4. Inspect planned playlists & pre-render UTF-8 `.m3u8` payloads.
     let mut rendered_playlists: Vec<(RelativePath, String)> =
         Vec::with_capacity(plan.playlists.len());
     let mut playlist_bytes: u64 = 0;
@@ -515,12 +794,14 @@ pub fn run_preflight_with_progress(
         rendered_playlists.push((playlist.target_rel_path.clone(), content));
     }
 
-    // 4. Verify destination volume free space against remaining bytes + safety margin.
+    // 5. Verify destination volume free space against remaining bytes + safety margin.
     let copy_bytes: u64 = pending_copies
         .iter()
         .map(|op| op.source_size_bytes)
         .fold(0u64, u64::saturating_add);
-    let remaining_copy_bytes = copy_bytes.saturating_add(playlist_bytes);
+    let remaining_copy_bytes = copy_bytes
+        .saturating_add(replace_bytes)
+        .saturating_add(playlist_bytes);
     let margin_bytes = space_margin_mb.saturating_mul(1024 * 1024);
     let required_bytes = remaining_copy_bytes.saturating_add(margin_bytes);
 
@@ -564,6 +845,7 @@ pub fn run_preflight_with_progress(
     Ok(PreFlightSummary {
         pending_copies,
         already_present,
+        already_replaced,
         rendered_playlists,
         remaining_copy_bytes,
         margin_bytes,
@@ -606,7 +888,13 @@ pub fn execute_plan(
 
     // Phase 1: Zero-write pre-flight verification.
     let total_start = Instant::now();
-    let preflight = run_preflight_with_progress(plan, args.space_margin_mb, disk_space, stdout)?;
+    let preflight = run_preflight_with_archive(
+        plan,
+        args.space_margin_mb,
+        args.archive_replaced.as_deref(),
+        disk_space,
+        stdout,
+    )?;
     let preflight_elapsed = total_start.elapsed();
 
     let generated_at = Timestamp::now();
@@ -620,6 +908,7 @@ pub fn execute_plan(
         };
         let summary = ExecutionSummary {
             copied_count: 0,
+            replaced_count: 0,
             skipped_already_present_count: preflight.already_present.len() as u64,
             playlists_written_count: 0,
             failed_count: 0,
@@ -665,8 +954,11 @@ pub fn execute_plan(
         dry_run: false,
         ..ExecutionSummary::default()
     };
-    let mut events: Vec<ExecutionEvent> =
-        Vec::with_capacity(plan.copy_operations.len() + preflight.rendered_playlists.len());
+    let mut events: Vec<ExecutionEvent> = Vec::with_capacity(
+        plan.copy_operations.len()
+            + plan.replace_operations.len()
+            + preflight.rendered_playlists.len(),
+    );
 
     // Process all audio/album-art copy operations in deterministic plan order.
     let copy_start = Instant::now();
@@ -719,6 +1011,65 @@ pub fn execute_plan(
         };
 
         record_and_emit(event, &mut summary, &mut events, &mut log_writer, stdout)?;
+    }
+
+    // Process all planned quality-upgrade replacements (verify new first, archive old second).
+    let already_replaced_keys: BTreeSet<CaseFoldedPath> = preflight
+        .already_replaced
+        .iter()
+        .map(CaseFoldedPath::from_relative_path)
+        .collect();
+    if let Some(archive_root) = args.archive_replaced.as_deref() {
+        for rep in &plan.replace_operations {
+            let kind = match rep.kind {
+                CopyKind::Audio => ExecutionItemKind::Audio,
+                CopyKind::AlbumArt => ExecutionItemKind::AlbumArt,
+            };
+            let folded = CaseFoldedPath::from_relative_path(&rep.target_rel_path);
+            let event = if already_replaced_keys.contains(&folded) {
+                ExecutionEvent {
+                    timestamp: Timestamp::now(),
+                    kind,
+                    target_rel_path: rep.target_rel_path.clone(),
+                    source_path: Some(rep.source_path.clone()),
+                    content_hash: Some(rep.source_hash),
+                    bytes_written: None,
+                    outcome: ExecutionOutcome::SkippedAlreadyPresent,
+                    error: None,
+                }
+            } else {
+                match library_writer.replace_file_with_archive(
+                    &rep.source_path,
+                    &rep.target_rel_path,
+                    rep.source_hash,
+                    rep.source_size_bytes,
+                    &rep.replaced_files,
+                    archive_root,
+                ) {
+                    Ok(bytes_written) => ExecutionEvent {
+                        timestamp: Timestamp::now(),
+                        kind,
+                        target_rel_path: rep.target_rel_path.clone(),
+                        source_path: Some(rep.source_path.clone()),
+                        content_hash: Some(rep.source_hash),
+                        bytes_written: Some(bytes_written),
+                        outcome: ExecutionOutcome::Replaced,
+                        error: None,
+                    },
+                    Err(err) => ExecutionEvent {
+                        timestamp: Timestamp::now(),
+                        kind,
+                        target_rel_path: rep.target_rel_path.clone(),
+                        source_path: Some(rep.source_path.clone()),
+                        content_hash: Some(rep.source_hash),
+                        bytes_written: None,
+                        outcome: ExecutionOutcome::Failed,
+                        error: Some(err.to_string()),
+                    },
+                }
+            };
+            record_and_emit(event, &mut summary, &mut events, &mut log_writer, stdout)?;
+        }
     }
     let copy_elapsed = copy_start.elapsed();
 
@@ -794,6 +1145,7 @@ fn record_and_emit(
     let status = match event.outcome {
         ExecutionOutcome::Failed => "FAILURE",
         ExecutionOutcome::Copied
+        | ExecutionOutcome::Replaced
         | ExecutionOutcome::SkippedAlreadyPresent
         | ExecutionOutcome::Written => "SUCCESS",
     };
@@ -1237,6 +1589,7 @@ mod tests {
         let dry_args = ExecuteArgs {
             plan: tmp.path().join("plan.json"),
             dry_run: true,
+            archive_replaced: None,
             space_margin_mb: 0,
             log: log_path.clone(),
             report: report_path.clone(),
@@ -1332,6 +1685,7 @@ mod tests {
         let args = ExecuteArgs {
             plan: tmp.path().join("plan.json"),
             dry_run: false,
+            archive_replaced: None,
             space_margin_mb: 0,
             log: log_path.clone(),
             report: report_path.clone(),

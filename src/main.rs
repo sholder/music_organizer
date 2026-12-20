@@ -68,12 +68,13 @@ fn main() -> ExitCode {
             Ok(result) => {
                 if !result.summary.dry_run {
                     println!(
-                        "Executed plan in {} (pre-flight {}, copy {}, playlists {}): {} copied ({}), {} skipped (already verified), {} playlist(s) written, {} failed.",
+                        "Executed plan in {} (pre-flight {}, copy {}, playlists {}): {} copied, {} replaced ({} written), {} skipped (already verified), {} playlist(s) written, {} failed.",
                         report::format_duration(result.timings.total),
                         report::format_duration(result.timings.preflight),
                         report::format_duration(result.timings.copy_files),
                         report::format_duration(result.timings.write_playlists),
                         result.summary.copied_count,
+                        result.summary.replaced_count,
                         report::format_bytes(result.summary.total_bytes_copied),
                         result.summary.skipped_already_present_count,
                         result.summary.playlists_written_count,

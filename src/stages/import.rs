@@ -132,6 +132,7 @@ pub fn run_import(args: &ImportArgs) -> Result<ImportResult, ImportError> {
         overrides: None,
         unsorted_dir: args.unsorted_dir.clone(),
         use_takeout_csv: false,
+        allow_quality_upgrades: false,
         init_overrides: None,
         output: plan_json.clone(),
         report: plan_report,
@@ -165,6 +166,7 @@ pub fn run_import(args: &ImportArgs) -> Result<ImportResult, ImportError> {
     let execute_args = ExecuteArgs {
         plan: plan_json,
         dry_run: !args.apply,
+        archive_replaced: None,
         space_margin_mb: args.space_margin_mb,
         log: execution_log,
         report: execution_report,

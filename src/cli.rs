@@ -109,6 +109,12 @@ pub struct PlanArgs {
     #[arg(long = "use-takeout-csv", default_value_t = false)]
     pub use_takeout_csv: bool,
 
+    /// Plan explicit replacement operations when a higher-quality source supersedes
+    /// a lower-quality file already in `--target-root` (requires `--archive-replaced`
+    /// during `execute`).
+    #[arg(long = "allow-quality-upgrades", default_value_t = false)]
+    pub allow_quality_upgrades: bool,
+
     /// Optional path to generate a commented starter `overrides.toml` (refuses to overwrite).
     #[arg(long = "init-overrides", value_name = "FILE")]
     pub init_overrides: Option<PathBuf>,
@@ -131,6 +137,11 @@ pub struct ExecuteArgs {
     /// Run all pre-flight checks and report actions without writing to the target library.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+
+    /// Separate archive directory where superseded lower-quality files are moved
+    /// (with BLAKE3 verification) when executing planned quality upgrades.
+    #[arg(long = "archive-replaced", value_name = "DIR")]
+    pub archive_replaced: Option<PathBuf>,
 
     /// Extra free-space safety margin in MiB required on the destination volume.
     #[arg(long = "space-margin-mb", value_name = "MB", default_value_t = 100)]
@@ -235,6 +246,9 @@ impl Cli {
             }
             Command::Execute(args) => {
                 ensure_non_empty_path("--plan", &args.plan)?;
+                if let Some(path) = &args.archive_replaced {
+                    ensure_non_empty_path("--archive-replaced", path)?;
+                }
                 ensure_non_empty_path("--log", &args.log)?;
                 ensure_non_empty_path("--report", &args.report)?;
                 Ok(ValidatedCommand::Execute(args))
@@ -531,6 +545,7 @@ mod tests {
                 overrides: None,
                 unsorted_dir: "_Unsorted".to_string(),
                 use_takeout_csv: false,
+                allow_quality_upgrades: false,
                 init_overrides: None,
                 output: PathBuf::from("plan.json"),
                 report: PathBuf::from("plan_report.md"),
@@ -547,6 +562,7 @@ mod tests {
             command: Command::Execute(ExecuteArgs {
                 plan: PathBuf::new(),
                 dry_run: false,
+                archive_replaced: None,
                 space_margin_mb: 100,
                 log: PathBuf::from("execution_log.jsonl"),
                 report: PathBuf::from("execution_report.md"),

@@ -21,6 +21,7 @@ pub enum ExecutionItemKind {
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionOutcome {
     Copied,
+    Replaced,
     SkippedAlreadyPresent,
     Written,
     Failed,
@@ -59,6 +60,8 @@ impl ExecutionEvent {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSummary {
     pub copied_count: u64,
+    #[serde(default)]
+    pub replaced_count: u64,
     pub skipped_already_present_count: u64,
     pub playlists_written_count: u64,
     pub failed_count: u64,
@@ -71,6 +74,12 @@ impl ExecutionSummary {
         match event.outcome {
             ExecutionOutcome::Copied => {
                 self.copied_count += 1;
+                if let Some(bytes) = event.bytes_written {
+                    self.total_bytes_copied += bytes;
+                }
+            }
+            ExecutionOutcome::Replaced => {
+                self.replaced_count += 1;
                 if let Some(bytes) = event.bytes_written {
                     self.total_bytes_copied += bytes;
                 }

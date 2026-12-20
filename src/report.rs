@@ -303,6 +303,13 @@ pub fn render_plan_report(plan: &MigrationPlan) -> String {
         "- **Files to Copy**: `{}` (`{audio_ops}` audio, `{art_ops}` album art)",
         plan.summary.total_files_to_copy
     );
+    if plan.summary.quality_upgrades_count > 0 {
+        let _ = writeln!(
+            out,
+            "- **Quality Upgrades (Archive-Backed Replacements)**: `{}`",
+            plan.summary.quality_upgrades_count
+        );
+    }
     let _ = writeln!(
         out,
         "- **Required Target Space**: {}",
@@ -588,6 +595,13 @@ pub fn render_execution_report(
         "- **Files Copied & Verified**: `{}` (`{copied_audio}` audio, `{copied_art}` album art)",
         summary.copied_count
     );
+    if summary.replaced_count > 0 {
+        let _ = writeln!(
+            out,
+            "- **Quality Upgrades Replaced (Old Archived)**: `{}`",
+            summary.replaced_count
+        );
+    }
     let _ = writeln!(
         out,
         "- **Total Bytes Copied**: {}",
@@ -721,6 +735,7 @@ fn format_execution_kind(kind: ExecutionItemKind) -> &'static str {
 fn format_execution_outcome(outcome: ExecutionOutcome) -> &'static str {
     match outcome {
         ExecutionOutcome::Copied => "copied",
+        ExecutionOutcome::Replaced => "replaced",
         ExecutionOutcome::SkippedAlreadyPresent => "skipped_already_present",
         ExecutionOutcome::Written => "written",
         ExecutionOutcome::Failed => "failed",

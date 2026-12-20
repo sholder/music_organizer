@@ -3,12 +3,12 @@
 ## Project Status
 
 - **Active Phase**: All planned phases complete (Phases 0–6 & FRs
-  `FR-01`–`FR-06`, `FR-11`)
+  `FR-01`–`FR-07`, `FR-11`)
 - **Unit Tests**: `138 passed; 0 failed` (`src/lib.rs`), plus
-  `28 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
+  `29 passed; 0 failed` integration tests (`tests/cli_smoke.rs`,
   `tests/stage1_analyze.rs`, `tests/stage2_plan.rs`, `tests/stage3_execute.rs`,
-  `tests/stage4_import.rs`, `tests/e2e_hardening.rs`,
-  `tests/write_boundary_audit.rs`) via `just test`
+  `tests/stage4_import.rs`, `tests/stage5_upgrades.rs`,
+  `tests/e2e_hardening.rs`, `tests/write_boundary_audit.rs`) via `just test`
 
 ## Environment Summary
 
@@ -83,6 +83,14 @@
   `<work-dir>/target_cache.json`. Defaults to a dry-run preview and stops
   cleanly (writing a starter `overrides.toml`) when collisions or `_Unsorted/`
   tracks are detected.
+- [x] **FR-07: Safe, reversible quality upgrades (`--archive-replaced`)** —
+  Added `--allow-quality-upgrades` on `plan` and `--archive-replaced <DIR>` on
+  `execute` (also honoring explicit `select_winner` overrides in
+  `overrides.toml`). Plans explicit `ReplaceOperation` entries for
+  higher-quality same-format or cross-format upgrades; Stage 3 stages and
+  BLAKE3-verifies the new track first, archives and verifies each superseded
+  file into a separate non-overlapping archive folder before removing the
+  original, and atomically renames the new track into place.
 - [x] **FR-11: Prebuilt release packaging & custom Homebrew tap distribution** —
   Added MIT `LICENSE`, `Cargo.toml` package metadata, GitHub Actions release
   workflow (`.github/workflows/release.yml`) building `aarch64-apple-darwin` and
@@ -93,12 +101,6 @@
 
 ## Backlog / Future Feature Requests
 
-- [ ] **FR-07: Safe, reversible quality upgrades (`--archive-replaced`)** — Add
-  an opt-in upgrade workflow (via `overrides.toml` or `--allow-quality-upgrades`
-  with `--archive-replaced`) that plans explicit replacement operations for
-  higher-quality same-format or cross-format upgrades, copies and
-  BLAKE3-verifies the new track first, and moves the superseded lower-quality
-  file into a separate archive folder rather than permanently deleting it.
 - [ ] **FR-08: `_Unsorted/` re-organization command** — Add a command or mode
   that scans `_Unsorted/` inside `--target-root`, identifies tracks with newly
   populated `Artist`/`Album` tags (or matching `overrides.toml` entries), copies

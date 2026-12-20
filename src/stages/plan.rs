@@ -17,7 +17,7 @@ use crate::domain::overrides::{
 use crate::domain::plan::{
     AlreadyPresentRecord, CollisionCandidate, CollisionReason, CollisionRecord, CopyKind,
     CopyOperation, InferenceSource, InferredSuggestions, MigrationPlan, MissingTagRecord,
-    PlanSummary, SkippedDuplicate, SplitCompilationAdvisory,
+    PlanSummary, ReplaceOperation, ReplacedFile, SkippedDuplicate, SplitCompilationAdvisory,
 };
 use crate::domain::source::{AudioFileRecord, SourceRole, SourceRoot};
 use crate::domain::time::Timestamp;
@@ -132,6 +132,7 @@ pub struct PlanOptions {
     pub target_root: PathBuf,
     pub unsorted_dir: String,
     pub use_takeout_csv: bool,
+    pub allow_quality_upgrades: bool,
     pub created_at: Timestamp,
 }
 
@@ -146,6 +147,7 @@ pub fn build_migration_plan(
         target_root,
         unsorted_dir,
         use_takeout_csv,
+        allow_quality_upgrades,
         created_at,
     } = options;
     overrides.validate()?;
@@ -488,6 +490,9 @@ pub fn build_migration_plan(
     // Tracks the winning destination directory per item index (even for collision losers!)
     // so ExistingLibrary album art is preserved when a Takeout FLAC beats an ExistingLibrary MP3.
     let mut winning_dest_dir_by_idx: BTreeMap<usize, Option<RelativePath>> = BTreeMap::new();
+    // Tracks eligible quality-upgrade / override-selected replacements of ExistingUnifiedTarget files.
+    let mut replace_targets_by_winner_idx: BTreeMap<usize, Vec<ReplacedFile>> = BTreeMap::new();
+    let mut superseded_target_indices: BTreeSet<usize> = BTreeSet::new();
 
     for group_indices in components.values() {
         if group_indices.len() == 1 {
@@ -586,6 +591,31 @@ pub fn build_migration_plan(
                     deferred_keep_both.push(loser_idx);
                 }
             }
+        } else if !items[winner_idx].already_in_target {
+            let target_losers: Vec<usize> = loser_indices
+                .iter()
+                .copied()
+                .filter(|&idx| items[idx].already_in_target)
+                .collect();
+            let eligible_upgrade = !target_losers.is_empty()
+                && (overridden
+                    || (allow_quality_upgrades
+                        && target_losers
+                            .iter()
+                            .all(|&l| is_strict_quality_upgrade(&items[winner_idx], &items[l]))));
+            if eligible_upgrade {
+                let mut replaced: Vec<ReplacedFile> = target_losers
+                    .iter()
+                    .map(|&l| ReplacedFile {
+                        target_rel_path: items[l].target_rel_path.clone(),
+                        expected_hash: items[l].record.content_hash,
+                        expected_size_bytes: items[l].record.size_bytes,
+                    })
+                    .collect();
+                replaced.sort_by(|a, b| a.target_rel_path.cmp(&b.target_rel_path));
+                replace_targets_by_winner_idx.insert(winner_idx, replaced);
+                superseded_target_indices.extend(target_losers);
+            }
         }
     }
 
@@ -617,6 +647,7 @@ pub fn build_migration_plan(
     // 7. Build audio CopyOperations, post-collision MissingTagRecords, SkippedDuplicates,
     //    and PlannedTracks using final resolved/disambiguated paths.
     let mut copy_operations: Vec<CopyOperation> = Vec::new();
+    let mut replace_operations: Vec<ReplaceOperation> = Vec::new();
     let mut skipped_exact_duplicates: Vec<SkippedDuplicate> = Vec::new();
     let mut missing_tag_records: Vec<MissingTagRecord> = Vec::new();
     let mut planned_tracks: Vec<PlannedTrack> = Vec::new();
@@ -646,7 +677,9 @@ pub fn build_migration_plan(
         }
 
         if item.already_in_target {
-            planned_tracks.push(to_planned_track(item, item.target_rel_path.clone()));
+            if !superseded_target_indices.contains(&idx) {
+                planned_tracks.push(to_planned_track(item, item.target_rel_path.clone()));
+            }
             continue;
         }
 
@@ -680,13 +713,24 @@ pub fn build_migration_plan(
             } else if item.csv_applied {
                 csv_assisted_surviving_count += 1;
             }
-            copy_operations.push(CopyOperation {
-                kind: CopyKind::Audio,
-                source_path: item.source_path.clone(),
-                source_size_bytes: item.record.size_bytes,
-                source_hash: item.record.content_hash,
-                target_rel_path: allocated_rel.clone(),
-            });
+            if let Some(replaced_files) = replace_targets_by_winner_idx.remove(&idx) {
+                replace_operations.push(ReplaceOperation {
+                    kind: CopyKind::Audio,
+                    source_path: item.source_path.clone(),
+                    source_size_bytes: item.record.size_bytes,
+                    source_hash: item.record.content_hash,
+                    target_rel_path: allocated_rel.clone(),
+                    replaced_files,
+                });
+            } else {
+                copy_operations.push(CopyOperation {
+                    kind: CopyKind::Audio,
+                    source_path: item.source_path.clone(),
+                    source_size_bytes: item.record.size_bytes,
+                    source_hash: item.record.content_hash,
+                    target_rel_path: allocated_rel.clone(),
+                });
+            }
             planned_tracks.push(to_planned_track(item, allocated_rel.clone()));
         }
     }
@@ -771,6 +815,7 @@ pub fn build_migration_plan(
 
     // 10. Sort all collections deterministically and compute summary
     copy_operations.sort_by(|a, b| a.target_rel_path.cmp(&b.target_rel_path));
+    replace_operations.sort_by(|a, b| a.target_rel_path.cmp(&b.target_rel_path));
     skipped_exact_duplicates.sort_by(|a, b| {
         (&a.canonical_target_rel, a.content_hash).cmp(&(&b.canonical_target_rel, b.content_hash))
     });
@@ -784,6 +829,7 @@ pub fn build_migration_plan(
         total_bytes_to_copy: copy_operations
             .iter()
             .map(|op| op.source_size_bytes)
+            .chain(replace_operations.iter().map(|rep| rep.source_size_bytes))
             .fold(0u64, u64::saturating_add),
         exact_duplicate_files_skipped: skipped_exact_duplicates
             .iter()
@@ -794,6 +840,7 @@ pub fn build_migration_plan(
         missing_tag_count: missing_tag_records.len() as u64,
         unsorted_count: unsorted_surviving_count,
         csv_assisted_count: csv_assisted_surviving_count,
+        quality_upgrades_count: replace_operations.len() as u64,
         playlists_planned: playlists.len() as u64,
         playlist_entries_matched: playlists
             .iter()
@@ -816,6 +863,7 @@ pub fn build_migration_plan(
     let mut plan = MigrationPlan::new(created_at, catalog.created_at, target_root);
     plan.source_roots = catalog.roots.clone();
     plan.copy_operations = copy_operations;
+    plan.replace_operations = replace_operations;
     plan.skipped_exact_duplicates = skipped_exact_duplicates;
     plan.already_in_target = already_in_target;
     plan.collisions = collisions;
@@ -1082,6 +1130,7 @@ pub fn run_plan(args: &PlanArgs) -> Result<MigrationPlan, PlanError> {
             target_root: resolved_target_root,
             unsorted_dir: args.unsorted_dir.clone(),
             use_takeout_csv: args.use_takeout_csv,
+            allow_quality_upgrades: args.allow_quality_upgrades,
             created_at: Timestamp::now(),
         },
     )?;
@@ -1406,6 +1455,13 @@ fn collision_rank_key(item: &DeduplicatedAudio<'_>) -> CollisionRankKey {
     }
 }
 
+fn is_strict_quality_upgrade(
+    winner: &DeduplicatedAudio<'_>,
+    loser: &DeduplicatedAudio<'_>,
+) -> bool {
+    collision_rank_key(winner).quality > collision_rank_key(loser).quality
+}
+
 fn to_collision_candidate(item: &DeduplicatedAudio<'_>) -> CollisionCandidate {
     CollisionCandidate {
         root_id: item.record.root_id.clone(),
@@ -1667,6 +1723,7 @@ mod tests {
             target_root: PathBuf::from("/dst/unified"),
             unsorted_dir: "_Unsorted".to_string(),
             use_takeout_csv: false,
+            allow_quality_upgrades: false,
             created_at: Timestamp::parse_rfc3339("2026-06-02T12:00:00Z").unwrap(),
         }
     }

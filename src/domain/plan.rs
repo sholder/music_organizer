@@ -28,6 +28,26 @@ pub struct CopyOperation {
     pub target_rel_path: RelativePath,
 }
 
+/// Existing file in `--target-root` that will be archived (never permanently
+/// deleted) when superseded by a verified quality upgrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacedFile {
+    pub target_rel_path: RelativePath,
+    pub expected_hash: ContentHash,
+    pub expected_size_bytes: u64,
+}
+
+/// Planned safe, reversible quality-upgrade replacement operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceOperation {
+    pub kind: CopyKind,
+    pub source_path: PathBuf,
+    pub source_size_bytes: u64,
+    pub source_hash: ContentHash,
+    pub target_rel_path: RelativePath,
+    pub replaced_files: Vec<ReplacedFile>,
+}
+
 /// Exact byte-identical duplicates collapsed onto a single canonical target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedDuplicate {
@@ -201,6 +221,8 @@ pub struct PlanSummary {
     /// supplied at least one surviving tag field.
     #[serde(default)]
     pub csv_assisted_count: u64,
+    #[serde(default)]
+    pub quality_upgrades_count: u64,
     pub playlists_planned: u64,
     pub playlist_entries_matched: u64,
     pub playlist_entries_unmatched: u64,
@@ -218,6 +240,8 @@ pub struct MigrationPlan {
     #[serde(default)]
     pub source_roots: Vec<SourceRoot>,
     pub copy_operations: Vec<CopyOperation>,
+    #[serde(default)]
+    pub replace_operations: Vec<ReplaceOperation>,
     pub skipped_exact_duplicates: Vec<SkippedDuplicate>,
     pub already_in_target: Vec<AlreadyPresentRecord>,
     pub collisions: Vec<CollisionRecord>,
@@ -242,6 +266,7 @@ impl MigrationPlan {
             target_root,
             source_roots: Vec::new(),
             copy_operations: Vec::new(),
+            replace_operations: Vec::new(),
             skipped_exact_duplicates: Vec::new(),
             already_in_target: Vec::new(),
             collisions: Vec::new(),
