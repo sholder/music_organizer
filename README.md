@@ -5,6 +5,8 @@ Music exports and existing `<Album>/` libraries into a unified, cross-platform
 `<Artist>/<Album>/` music library with offline `.m3u8` playlists—strictly
 without modifying source files or embedded audio tags.
 
+Inspired by my buddy Keith and [music.openwith.app](https://music.openwith.app).
+
 ## Three-Stage Workflow
 
 1. **Stage 1 (`analyze`)**: Read-only scan across Takeout folders and existing
